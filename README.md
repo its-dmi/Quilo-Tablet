@@ -1,7 +1,7 @@
 # Quilo-Tablet
 Turn your old android tablet into a customizable dashboard using python!
 
-V1.0.0
+v0.1.0-alpha
 Release - 11 June 2026
 About:
 First release to GitHub!
