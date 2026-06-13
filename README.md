@@ -1,10 +1,11 @@
 # Quilo-Tablet
 Turn your old android tablet into a customizable dashboard using python!
 
-v0.1.0-alpha
-Release - 11 June 2026
-About:
-First release to GitHub!
+v0.2.0-alpha
+Release - 14 June 2026
+A big update! I added time-block routine maker and block-study, which I originally added to Quilo (github.com/its-dmi/Quilo).
+
+
 The whole program is ran by a "main loader" that is created by turning a python program, that uses kivy library, into an apk using buildozer.
 Currently works solely for amazon fire tablets.
 To run: build the apk using buildozer.spec.ini and buildozer (I used google colab), install it in the fire tablet, and put brain.py in the directory: /sdcard/Quilo/brain.py
