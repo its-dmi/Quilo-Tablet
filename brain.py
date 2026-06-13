@@ -1,5 +1,5 @@
 """
-Quilo Tablet Study Tool — brain.py  (v4)
+Quilo Tablet Study Tool — brain.py
 Push files:
   adb push brain.py  /sdcard/Quilo/brain.py
   adb push logo.png  /sdcard/Quilo/logo.png
@@ -9,7 +9,7 @@ Sync export:
   tap Sync > Export  then:  adb pull /sdcard/Quilo/quilo_export.json
 """
 
-import json, os, uuid, random, re, math, time, colorsys
+import json, os, uuid, random, re, time
 from datetime import datetime, timedelta
 from kivy.core.window import Window
 
@@ -19,17 +19,19 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
+from kivy.core.text import LabelBase
+LabelBase.register(name='Icons', fn_regular='material-icons.ttf')
 from kivy.uix.button import Button
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
 from kivy.uix.widget import Widget
 from kivy.uix.image import Image
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.graphics import Color, RoundedRectangle, Rectangle, Line
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
 from kivy.utils import get_color_from_hex
 import hmac, hashlib
-import gc
 from kivy.config import Config
 Config.set('graphics', 'max_fps', '30')
 
@@ -59,6 +61,10 @@ def _sign_quilo(data: dict) -> dict:
     sig = hmac.new(QUILO_HMAC_SECRET, canonical, hashlib.sha256).hexdigest()
     return {**payload, "_sig": sig}
 
+# ═══════════════════════════════════════════════════════════
+# Library
+# ═══════════════════════════════════════════════════════════
+
 C = {
     'bg':       get_color_from_hex('#080f1eff'),
     'sidebar':  get_color_from_hex('#060c17ff'),
@@ -81,6 +87,17 @@ C = {
     'text2':    get_color_from_hex('#94a3b8ff'),
     'text3':    get_color_from_hex('#475569ff'),
     'transp':   (0, 0, 0, 0),
+}
+
+ICONS = {
+    'anchor': '\uF035',      # ⚓
+    'pencil': '\uF3EB',      # ✎
+    'clock': '\uF150',       # ⏰
+    'check_empty': '\uF131', # ☐
+    'check_done': '\uF132',  # ☑
+    'settings': '\uF1C6',    # ⚙️
+    'trash': '\uF1F8',       # 🗑️
+    'add': '\uF415',         # +
 }
 
 # ═══════════════════════════════════════════════════════════
@@ -114,6 +131,8 @@ state = {
     'streak_freezes':               0,
     'last_reset_date':              '',
     'study_block_completions':      {},
+    'tb_routines':                  {},  # Seeded as an empty dictionary
+    'tb_today_override':            None,
 }
 
 _saved_ts: dict = {}
@@ -223,7 +242,8 @@ _IMPORT_KEYS = ['routines', 'current_routine', 'routine_schedules',
                 'routines_enabled', 'screensaver_mode',
                 'last_weekly_reset', 'streak_freezes', 'exam_todos', 'mini_todos',
                 'daily_task_completions', 'sr_items', 'sr_last_processed_date',
-                'study_activities', 'study_block_completions']
+                'study_activities', 'study_block_completions',
+                'tb_routines', 'tb_today_override', 'block_study_categories']
 
 # ═══════════════════════════════════════════════════════════
 # DATA
@@ -282,6 +302,8 @@ def load_data():
             _brain_log(f"Load error: {e}")
         auto_import_check()
 
+    state.setdefault('tb_routines', {})
+    state.setdefault('tb_today_override', None)
     state.setdefault('mini_todos', [])
     state.setdefault('daily_task_completions', {})
     state.setdefault('sr_items', [])
@@ -894,6 +916,35 @@ def get_current_activity():
             return act
     return None
 
+def get_active_tb_routine():
+    # Defensively fetch the dict, falling back to an empty one if None or missing
+    routines = state.get('tb_routines')
+    if not isinstance(routines, dict):
+        routines = {}
+        
+    override = state.get('tb_today_override')
+    if override and override in routines:
+        return override, routines[override]
+        
+    for r_name, r_data in routines.items():
+        if isinstance(r_data, dict) and r_data.get('is_daily'):
+            return r_name, r_data
+            
+    return None, None
+
+def get_current_tb_block():
+    """Returns the currently active time block dict, if any."""
+    r_name, r_data = get_active_tb_routine()
+    if not r_data: return None
+    now = datetime.now()
+    for b in r_data.get('blocks', []):
+        parsed = parse_24h_range(b.get('range', ''))
+        if parsed:
+            s, e, dur = parsed
+            if s <= now < e:
+                return b
+    return None
+
 def get_upcoming_exams(limit=5):
     today = datetime.now().date()
     result = []
@@ -1258,7 +1309,7 @@ class CircleTimerWidget(FloatLayout):
         self._phase_lbl.text_size = (lw, None)
 
 
-class ActivityOnlyBar(BoxLayout):
+class ActivityOnlyBar(ButtonBehavior, BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation='horizontal', spacing=dp(10),
                          padding=[dp(12), dp(8)], **kw)
@@ -1275,15 +1326,26 @@ class ActivityOnlyBar(BoxLayout):
                            size_hint_y=None, height=dp(18))
         col.add_widget(self._top); col.add_widget(self._sub)
         self.add_widget(col)
-        # Sidebar toggle — placed here since expand_btn is removed from sidebar
+        
         _tog = QBtn(text='=', bg=C['card3'], size=16, h=dp(40), radius=8,
                     size_hint_x=None, width=dp(44))
         _tog.bind(on_press=lambda *_: sidebar_ref._toggle_collapse() if sidebar_ref else None)
         self.add_widget(_tog)
+        
+        self.bind(on_release=self._on_click) # Bind the tap
         bg_schedule('activity_bar', self._rebuild, 30)
         Clock.schedule_once(self._rebuild, 0.5)
 
     def _rebuild(self, dt=None):
+        tb_block = get_current_tb_block()
+        if tb_block:
+            color = C['success']
+            self._icon.text = '!'; self._icon.color = color
+            self._top.text  = tb_block.get('name', 'Time Block')
+            self._sub.text  = f'NOW (Time-Block)  ·  {tb_block.get("range", "")}'
+            _rs(self._strip, color)
+            return
+
         cur = get_current_activity()
         if cur:
             color = C['success']
@@ -1307,6 +1369,13 @@ class ActivityOnlyBar(BoxLayout):
                 self._top.text  = 'No more activities today'
                 self._sub.text  = ''
         _rs(self._strip, color)
+
+    def _on_click(self, *args):
+        tb_block = get_current_tb_block()
+        if tb_block and sm_ref:
+            sm_ref.current = 'current_block'
+            s = sm_ref.get_screen('current_block')
+            if hasattr(s, 'on_enter_refresh'): s.on_enter_refresh()
 
 # ═══════════════════════════════════════════════════════════
 # ROTATING STATUS BAR
@@ -2704,6 +2773,8 @@ class Sidebar(BoxLayout):
         ('Study Timer',   'pomodoro',     C['purple']),
         ('Spaced Rep',    'spaced_rep',   C['purple']),
         ('Exam Todos',    'exams',        C['warning']),
+        ('Time-Block',    'time_block',   C['accent']),
+        ('Block Study',   'block_study',  C['accent2']),
     ]
 
     def __init__(self, sm, **kw):
@@ -4639,6 +4710,725 @@ class SpacedRepetitionScreen(Screen):
     def on_pre_enter(self): self.on_enter_refresh()
 
 # ═══════════════════════════════════════════════════════════
+# CURRENT BLOCK SCREEN (Time-Block Tasks)
+# ═══════════════════════════════════════════════════════════
+class CurrentBlockScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(name='current_block', **kw)
+        self.root_box = BoxLayout(orientation='vertical')
+        _apply_bg(self.root_box, C['bg'])
+        self.add_widget(self.root_box)
+
+    def on_enter_refresh(self):
+        self.root_box.clear_widgets()
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58), padding=[dp(14), dp(10)])
+        _apply_bg(hdr, C['card2'])
+        bb = QBtn(text='< Home', bg=C['card3'], size_hint_x=None, width=dp(80), size=12)
+        bb.bind(on_press=lambda *_: setattr(sm_ref, 'current', 'home'))
+        hdr.add_widget(bb)
+        
+        block = get_current_tb_block()
+        if not block:
+            hdr.add_widget(QLabel(text='  No Active Time-Block', size=16, bold=True))
+            self.root_box.add_widget(hdr)
+            return
+        
+        hdr.add_widget(QLabel(text=f'  Block: {block.get("name", "Unknown")}', size=16, bold=True))
+        self.root_box.add_widget(hdr)
+
+        sv = ScrollView()
+        grid = GridLayout(cols=1, spacing=dp(8), padding=[dp(10), dp(10)], size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        sv.add_widget(grid)
+
+        for act in block.get('activities', []):
+            is_anchor = act.get('is_anchor', False)
+            done = act.get('completed', False)
+            bg_col = get_color_from_hex('#D4AF37ff') if is_anchor else C['card']
+            
+            card = Card(color=bg_col, radius=12, pad=dp(12), orientation='horizontal', 
+                        spacing=dp(10), size_hint_y=None, height=dp(70))
+            
+            chk = QBtn(text='Done' if done else '[ ]', bg=C['success'] if done else C['card3'], 
+                       size=18, h=dp(46), radius=8, size_hint_x=None, width=dp(60))
+            
+            def _tog(b, a=act):
+                a['completed'] = not a.get('completed', False)
+                b.text = 'Done' if a['completed'] else '[ ]'
+                b.set_color(C['success'] if a['completed'] else C['card3'])
+                save_data(["structure"])
+                
+            chk.bind(on_press=_tog)
+            card.add_widget(chk)
+
+            info = BoxLayout(orientation='vertical', spacing=dp(2))
+            title_col = get_color_from_hex('#000000ff') if is_anchor else C['text']
+            info.add_widget(QLabel(text=act.get('name', ''), size=15, bold=is_anchor, color=title_col))
+            if act.get('mva'):
+                sub_col = get_color_from_hex('#333333ff') if is_anchor else C['text2']
+                info.add_widget(QLabel(text=f"MVA: {act['mva'].get('name', '')}", size=11, color=sub_col))
+            
+            card.add_widget(info)
+            grid.add_widget(card)
+        
+        self.root_box.add_widget(sv)
+
+    def on_pre_enter(self): self.on_enter_refresh()
+
+# ═══════════════════════════════════════════════════════════
+# TIME-BLOCK ROUTINES VIEWER
+# ═══════════════════════════════════════════════════════════
+class TimeBlockScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(name='time_block', **kw)
+        self.root_box = BoxLayout(orientation='vertical')
+        _apply_bg(self.root_box, C['bg'])
+        self.add_widget(self.root_box)
+
+    def on_enter_refresh(self):
+        self.root_box.clear_widgets()
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58), padding=[dp(14), dp(10)])
+        _apply_bg(hdr, C['card2'])
+        hdr.add_widget(QLabel(text='Time-Block Routines', size=17, bold=True, color=C['accent']))
+        
+        # New Native Create Button
+        add_btn = QBtn(text='+ New', bg=C['success'], size_hint_x=None, width=dp(70), size=13)
+        add_btn.bind(on_press=self._create_native_routine)
+        hdr.add_widget(add_btn)
+        
+        self.root_box.add_widget(hdr)
+
+        sv = ScrollView()
+        grid = GridLayout(cols=1, spacing=dp(12), padding=[dp(10), dp(10)], size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        sv.add_widget(grid)
+
+        tb_data = state.get('tb_routines', {})
+        if not tb_data:
+            ec = Card(color=C['card'], size_hint_y=None, height=dp(110), orientation='vertical')
+            ec.add_widget(QLabel(text='No Routines.\nCreate one or sync from Quilo.', size=14, color=C['text2'], halign='center'))
+            grid.add_widget(ec)
+        else:
+            override = state.get('tb_today_override')
+            for r_name, r_data in tb_data.items():
+                is_active = (override == r_name) or (not override and r_data.get('is_daily'))
+                card = Card(color=C['green_bg'] if is_active else C['card'], radius=14, pad=dp(12),
+                            orientation='vertical', spacing=dp(6), size_hint_y=None, height=dp(90))
+                
+                info = BoxLayout(orientation='horizontal')
+                info.add_widget(QLabel(text=r_name, size=15, bold=True, color=C['success'] if is_active else C['text']))
+                if is_active:
+                    info.add_widget(QLabel(text='[ACTIVE]', size=10, bold=True, color=C['warning'], halign='right'))
+                card.add_widget(info)
+                
+                block_count = len(r_data.get('blocks', []))
+                
+                actions = BoxLayout(orientation='horizontal', spacing=dp(10))
+                actions.add_widget(QLabel(text=f"{block_count} Blocks", size=12, color=C['text2']))
+                
+                edit_btn = QBtn(text='Edit', bg=C['card3'], size_hint_x=None, width=dp(60), h=dp(30))
+                edit_btn.bind(on_press=lambda x, n=r_name: self._edit_routine(n))
+                actions.add_widget(edit_btn)
+                
+                card.add_widget(actions)
+                grid.add_widget(card)
+
+        self.root_box.add_widget(sv)
+
+    def _create_native_routine(self, *args):
+        # Open the input popup to ask for the routine name
+        input_popup('New Time-Block Routine', 'e.g. Morning Focus, Weekend...', self._on_routine_name_entered)
+
+    def _on_routine_name_entered(self, name):
+        name = name.strip()
+        if not name:
+            return
+            
+        # Safely fetch or initialize tb_routines
+        tb_routines = state.get('tb_routines')
+        if not isinstance(tb_routines, dict):
+            tb_routines = {}
+            state['tb_routines'] = tb_routines
+            
+        # Prevent overwriting an existing routine
+        if name in tb_routines:
+            info_popup('Error', 'A routine with that name already exists.')
+            return
+            
+        # Initialize the new routine
+        tb_routines[name] = {
+            "is_daily": False,
+            "blocks": []
+        }
+        save_data(["tb_routines"])
+        
+        # Navigate to the editor screen with the new name
+        if sm_ref:
+            editor = sm_ref.get_screen('tb_editor')
+            editor.current_routine_name = name
+            editor.on_enter_refresh()
+            sm_ref.current = 'tb_editor'
+
+    def _edit_routine(self, r_name):
+        if sm_ref:
+            editor = sm_ref.get_screen('tb_editor')
+            editor.current_routine_name = r_name
+            sm_ref.current = 'tb_editor'
+
+    def on_pre_enter(self): self.on_enter_refresh()
+
+# ═══════════════════════════════════════════════════════════
+# PROPER BLOCK STUDY SCREEN (Vertical Progression Map)
+# ═══════════════════════════════════════════════════════════
+class BlockStudyScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(name='block_study', **kw)
+        self.root_box = BoxLayout(orientation='vertical')
+        _apply_bg(self.root_box, C['bg'])
+        self.add_widget(self.root_box)
+        
+        # State tracking for the map
+        self.sequence = [] 
+        self.current_step = 0
+        self.is_running = False
+        self.time_left = 0
+        self._timer_event = None
+
+    def on_enter_refresh(self):
+        self.root_box.clear_widgets()
+        
+        # Header
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58), padding=[dp(14), dp(10)])
+        _apply_bg(hdr, C['card2'])
+        hdr.add_widget(QLabel(text='Block Study Sequence', size=17, bold=True, color=C['accent2']))
+        self.root_box.add_widget(hdr)
+
+        if not self.sequence:
+            self._render_setup()
+        else:
+            self._render_progression_map()
+
+    def _render_setup(self):
+        inner = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(14))
+        
+        inner.add_widget(QLabel(text='Number of Study Blocks:', size=14, bold=True, size_hint_y=None, height=dp(20)))
+        self.blocks_input = TextInput(text='4', multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(46))
+        inner.add_widget(self.blocks_input)
+
+        inner.add_widget(QLabel(text='Study (min) / Break (min):', size=14, bold=True, size_hint_y=None, height=dp(20)))
+        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        self.work_input = TextInput(text='50', multiline=False, background_color=C['card3'], foreground_color=C['text'])
+        self.break_input = TextInput(text='10', multiline=False, background_color=C['card3'], foreground_color=C['text'])
+        row.add_widget(self.work_input)
+        row.add_widget(self.break_input)
+        inner.add_widget(row)
+
+        inner.add_widget(Sp())
+        
+        start_btn = QBtn(text='Generate & Start Sequence', bg=C['accent2'], h=dp(56), radius=12)
+        start_btn.bind(on_press=self._generate_sequence)
+        inner.add_widget(start_btn)
+
+        self.root_box.add_widget(inner)
+
+    def _generate_sequence(self, *args):
+        try:
+            blocks = int(self.blocks_input.text.strip())
+            w_min = int(self.work_input.text.strip())
+            b_min = int(self.break_input.text.strip())
+        except:
+            info_popup('Invalid Input', 'Please enter valid integers.')
+            return
+
+        self.sequence = []
+        for i in range(blocks):
+            self.sequence.append({"type": "study", "duration": w_min * 60, "name": f"Study Block {i+1}", "status": "pending"})
+            if i < blocks - 1:
+                self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
+        
+        self.current_step = 0
+        self.is_running = False
+        self.time_left = self.sequence[self.current_step]["duration"]
+        self.on_enter_refresh()
+
+    def _render_progression_map(self):
+        # Timer Display
+        timer_box = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(120), padding=dp(10))
+        _apply_bg(timer_box, C['card'])
+        
+        current_step_data = self.sequence[self.current_step]
+        mins, secs = divmod(self.time_left, 60)
+        
+        timer_color = C['accent2'] if current_step_data['type'] == 'study' else C['success']
+        self.lbl_time = QLabel(text=f"{int(mins):02d}:{int(secs):02d}", size=48, bold=True, color=timer_color, halign='center')
+        timer_box.add_widget(self.lbl_time)
+        
+        controls = BoxLayout(orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(40))
+        self.btn_play = QBtn(text='Pause' if self.is_running else 'Start', bg=C['accent2'], radius=8)
+        self.btn_play.bind(on_press=self._toggle_timer)
+        controls.add_widget(self.btn_play)
+        
+        btn_stop = QBtn(text='End Sequence', bg=C['card3'], radius=8)
+        btn_stop.bind(on_press=self._end_sequence)
+        controls.add_widget(btn_stop)
+        
+        timer_box.add_widget(controls)
+        self.root_box.add_widget(timer_box)
+
+        # Vertical Progression Map (Bullet Points)
+        sv = ScrollView()
+        grid = GridLayout(cols=1, spacing=dp(0), padding=[dp(20), dp(10)], size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        
+        for idx, step in enumerate(self.sequence):
+            row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50))
+            
+            # Bullet/Line graphic column
+            graphic_col = FloatLayout(size_hint_x=None, width=dp(40))
+            
+            color = C['text3'] # Default pending
+            if idx < self.current_step: color = C['success'] # Done
+            elif idx == self.current_step: color = C['accent2'] # Active
+
+            bullet = QLabel(text='●', size=20, color=color, pos_hint={'center_x': 0.5, 'center_y': 0.5})
+            graphic_col.add_widget(bullet)
+            
+            # Draw connecting line to the next item
+            if idx < len(self.sequence) - 1:
+                line = Widget(size_hint=(None, None), size=(dp(2), dp(50)), pos_hint={'center_x': 0.5, 'y': -0.5})
+                _apply_bg(line, C['text3'] if idx >= self.current_step else C['success'])
+                graphic_col.add_widget(line)
+                
+            row.add_widget(graphic_col)
+            
+            # Text column
+            text_col = BoxLayout(orientation='vertical', padding=[dp(10), 0, 0, 0])
+            title_color = C['text'] if idx == self.current_step else C['text2']
+            boldness = True if idx == self.current_step else False
+            text_col.add_widget(QLabel(text=step['name'], size=14, bold=boldness, color=title_color))
+            
+            dur_text = f"{step['duration'] // 60} min"
+            if idx == self.current_step: dur_text += "  ← ACTIVE"
+            elif idx < self.current_step: dur_text += "  ✓ DONE"
+            
+            text_col.add_widget(QLabel(text=dur_text, size=11, color=color))
+            row.add_widget(text_col)
+            
+            grid.add_widget(row)
+            
+        sv.add_widget(grid)
+        self.root_box.add_widget(sv)
+
+    def _toggle_timer(self, *args):
+        if self.is_running:
+            self.is_running = False
+            self.btn_play.text = 'Resume'
+            if self._timer_event: self._timer_event.cancel()
+        else:
+            self.is_running = True
+            self.btn_play.text = 'Pause'
+            self._timer_event = Clock.schedule_interval(self._tick, 1)
+
+    def _tick(self, dt):
+        if self.time_left > 0:
+            self.time_left -= 1
+            mins, secs = divmod(self.time_left, 60)
+            self.lbl_time.text = f"{int(mins):02d}:{int(secs):02d}"
+        else:
+            self._timer_event.cancel()
+            self.is_running = False
+            
+            if self.current_step < len(self.sequence) - 1:
+                self.current_step += 1
+                self.time_left = self.sequence[self.current_step]["duration"]
+                self.on_enter_refresh() # Re-render map to move the active bullet down
+            else:
+                info_popup('Sequence Complete', 'Great job! You finished the Block Study.')
+                self._end_sequence()
+
+    def _end_sequence(self, *args):
+        if self._timer_event: self._timer_event.cancel()
+        self.sequence = []
+        self.on_enter_refresh()
+
+    def on_pre_enter(self): self.on_enter_refresh()
+
+# ═══════════════════════════════════════════════════════════
+# TIME-BLOCK EDITOR SCREEN (Native Tablet Creation)
+# ═══════════════════════════════════════════════════════════
+class TimeBlockEditorScreen(Screen):
+    def __init__(self, **kw):
+        super().__init__(name='tb_editor', **kw)
+        self.root_box = BoxLayout(orientation='vertical')
+        _apply_bg(self.root_box, C['bg'])
+        self.add_widget(self.root_box)
+        self.current_routine_name = ""
+        self.current_view = 'blocks'       # 'blocks' or 'activities'
+        self.current_block_name = ""
+
+    def on_enter_refresh(self):
+        if self.current_view == 'blocks':
+            self._render_blocks_view()
+        else:
+            self._render_activities_view()
+
+    # ─── VIEW 1: BLOCKS ────────────────────────────────────────────
+    def _render_blocks_view(self):
+        self.root_box.clear_widgets()
+        
+        # Header
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58), padding=[dp(14), dp(10)])
+        _apply_bg(hdr, C['card2'])
+        bb = QBtn(text='< Routines', bg=C['card3'], size_hint_x=None, width=dp(100), size=12)
+        bb.bind(on_press=lambda *_: setattr(sm_ref, 'current', 'time_block'))
+        hdr.add_widget(bb)
+        hdr.add_widget(QLabel(text=f'  Edit: {self.current_routine_name}', size=16, bold=True, color=C['accent']))
+        
+        del_r_btn = QBtn(text='Delete Routine', bg=C['danger'], size_hint_x=None, width=dp(120), size=12)
+        del_r_btn.bind(on_press=self._delete_routine_prompt)
+        hdr.add_widget(del_r_btn)
+        self.root_box.add_widget(hdr)
+
+        # Controls & Settings
+        r_data = state.get('tb_routines', {}).get(self.current_routine_name, {})
+        is_daily = r_data.get('is_daily', False)
+
+        ctrl_box = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(70), padding=dp(15), spacing=dp(15))
+        _apply_bg(ctrl_box, C['card'])
+        
+        add_block_btn = QBtn(text='+ Add Block', bg=C['success'])
+        add_block_btn.bind(on_press=self._add_block_popup)
+        
+        daily_btn = QBtn(text='Daily: ON' if is_daily else 'Daily: OFF', bg=C['warning'] if is_daily else C['card3'])
+        def _toggle_daily(*_):
+            r_data['is_daily'] = not is_daily
+            save_data(["structure"])
+            self.on_enter_refresh()
+        daily_btn.bind(on_press=_toggle_daily)
+        
+        ctrl_box.add_widget(add_block_btn)
+        ctrl_box.add_widget(daily_btn)
+        self.root_box.add_widget(ctrl_box)
+        self.root_box.add_widget(Widget(size_hint_y=None, height=dp(10)))
+
+        # Blocks List
+        sv = ScrollView()
+        grid = GridLayout(cols=1, spacing=dp(10), padding=[dp(10), dp(10)], size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        sv.add_widget(grid)
+        self.root_box.add_widget(sv)
+
+        blocks = r_data.get('blocks', [])
+        if not blocks:
+            grid.add_widget(QLabel(text='No blocks created yet. Tap "+ Add Block".', size=14, color=C['text2'], halign='center', size_hint_y=None, height=dp(60)))
+
+        for b in blocks:
+            card = Card(color=C['card2'], radius=12, pad=dp(12), orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(80))
+            
+            info = BoxLayout(orientation='vertical', spacing=dp(4))
+            info.add_widget(QLabel(text=b.get('name', 'Block'), size=16, bold=True))
+            act_count = len(b.get('activities', []))
+            info.add_widget(QLabel(text=f"⏰ {b.get('range', '00:00 - 00:00')}  |  {act_count} Activities", size=12, color=C['text2']))
+            card.add_widget(info)
+            
+            btn_box = BoxLayout(orientation='horizontal', spacing=dp(8), size_hint_x=None, width=dp(150))
+            
+            edit_btn = QBtn(text='Activities ▶', bg=C['accent'], size=12)
+            edit_btn.bind(on_press=lambda x, bn=b['name']: self._open_block_activities(bn))
+            
+            del_btn = QBtn(text='X', bg=C['danger'], size=14, size_hint_x=None, width=dp(40))
+            del_btn.bind(on_press=lambda x, bn=b['name']: self._delete_block_prompt(bn))
+            
+            btn_box.add_widget(edit_btn)
+            btn_box.add_widget(del_btn)
+            card.add_widget(btn_box)
+            
+            grid.add_widget(card)
+
+    def _open_block_activities(self, block_name):
+        self.current_block_name = block_name
+        self.current_view = 'activities'
+        self.on_enter_refresh()
+
+    # ─── VIEW 2: ACTIVITIES ─────────────────────────────────────────
+    def _render_activities_view(self):
+        self.root_box.clear_widgets()
+        
+        # Header
+        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58), padding=[dp(14), dp(10)])
+        _apply_bg(hdr, C['card2'])
+        bb = QBtn(text='< Blocks', bg=C['card3'], size_hint_x=None, width=dp(90), size=12)
+        def _go_back(*_):
+            self.current_view = 'blocks'
+            self.on_enter_refresh()
+        bb.bind(on_press=_go_back)
+        hdr.add_widget(bb)
+        hdr.add_widget(QLabel(text=f'  Block: {self.current_block_name}', size=16, bold=True, color=C['accent2']))
+        
+        add_act_btn = QBtn(text='+ Add Activity', bg=C['purple'], size_hint_x=None, width=dp(130), size=12)
+        add_act_btn.bind(on_press=self._add_activity_popup)
+        hdr.add_widget(add_act_btn)
+        self.root_box.add_widget(hdr)
+
+        # Activities List
+        sv = ScrollView()
+        grid = GridLayout(cols=1, spacing=dp(8), padding=[dp(10), dp(10)], size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        sv.add_widget(grid)
+        self.root_box.add_widget(sv)
+
+        r_data = state['tb_routines'].get(self.current_routine_name, {})
+        blocks = r_data.get('blocks', [])
+        block = next((b for b in blocks if b['name'] == self.current_block_name), None)
+        
+        if not block:
+            self.current_view = 'blocks'
+            self.on_enter_refresh()
+            return
+
+        activities = block.get('activities', [])
+        if not activities:
+            grid.add_widget(QLabel(text='No activities yet. Tap "+ Add Activity".', size=14, color=C['text2'], halign='center', size_hint_y=None, height=dp(50)))
+
+        for idx, a in enumerate(activities):
+            is_anchor = a.get('is_anchor', False)
+            bg_col = get_color_from_hex('#D4AF3715') if is_anchor else C['card']
+            
+            card = Card(color=bg_col, radius=10, pad=dp(12), orientation='horizontal', spacing=dp(10), size_hint_y=None, height=dp(80))
+            
+            info = BoxLayout(orientation='vertical', spacing=dp(4))
+            name_str = f"⚓ {a['name']}" if is_anchor else a['name']
+            info.add_widget(QLabel(text=name_str, size=15, bold=True, color=get_color_from_hex('#D4AF37ff') if is_anchor else C['text']))
+            
+            dur_mva_str = f"{a.get('duration', 0)} mins"
+            if a.get('mva'):
+                dur_mva_str += f"  |  MVA: {a['mva']['name']} ({a['mva']['duration']}m)"
+            info.add_widget(QLabel(text=dur_mva_str, size=12, color=C['warning'] if a.get('mva') else C['text2']))
+            card.add_widget(info)
+            
+            btn_box = BoxLayout(orientation='horizontal', spacing=dp(6), size_hint_x=None, width=dp(160))
+            
+            anchor_btn = QBtn(text='⚓', bg=C['warning'] if is_anchor else C['card3'], size=14, size_hint_x=None, width=dp(40))
+            def _toggle_anchor(btn, act=a):
+                act['is_anchor'] = not act.get('is_anchor', False)
+                save_data(["structure"])
+                self.on_enter_refresh()
+            anchor_btn.bind(on_press=_toggle_anchor)
+
+            mva_btn = QBtn(text='MVA ✎', bg=C['accent2'], size=11, size_hint_x=None, width=dp(70))
+            mva_btn.bind(on_press=lambda x, act=a: self._mva_popup(act))
+            
+            del_btn = QBtn(text='X', bg=C['danger'], size=12, size_hint_x=None, width=dp(40))
+            del_btn.bind(on_press=lambda x, i=idx: self._delete_activity(i))
+            
+            btn_box.add_widget(anchor_btn)
+            btn_box.add_widget(mva_btn)
+            btn_box.add_widget(del_btn)
+            card.add_widget(btn_box)
+            
+            grid.add_widget(card)
+
+    # ─── POPUPS & ACTIONS ───────────────────────────────────────────
+    def _add_block_popup(self, *_):
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+        
+        body.add_widget(QLabel(text='Block Name', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        n_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        body.add_widget(n_in)
+        
+        body.add_widget(QLabel(text='Time Range (e.g. 09:00 - 11:00)', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        t_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        body.add_widget(t_in)
+        
+        err = QLabel(text='', size=10, color=C['danger'], size_hint_y=None, height=dp(20))
+        body.add_widget(err)
+        
+        p = [None]
+        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(40))
+        cb = QBtn(text='Cancel', bg=C['card3'])
+        sb = QBtn(text='Save', bg=C['success'])
+        
+        def _save(*_):
+            name = n_in.text.strip()
+            trange = t_in.text.strip()
+            if not name or not trange:
+                err.text = "Fields cannot be empty."
+                return
+            
+            if not parse_24h_range(trange):
+                err.text = "Invalid format. Use HH:MM - HH:MM"
+                return
+                
+            r_data = state['tb_routines'][self.current_routine_name]
+            if any(b['name'] == name for b in r_data.get('blocks', [])):
+                err.text = "Block name already exists."
+                return
+                
+            r_data.setdefault('blocks', []).append({
+                "name": name,
+                "range": trange,
+                "activities": []
+            })
+            save_data(["structure"])
+            p[0].dismiss()
+            self.on_enter_refresh()
+            
+        cb.bind(on_press=lambda *_: p[0].dismiss())
+        sb.bind(on_press=_save)
+        row.add_widget(cb); row.add_widget(sb)
+        body.add_widget(row)
+        
+        p[0] = make_popup('Add Block', body, (0.8, 0.55))
+        p[0].open()
+
+    def _add_activity_popup(self, *_):
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+        
+        body.add_widget(QLabel(text='Activity Name', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        n_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        body.add_widget(n_in)
+        
+        body.add_widget(QLabel(text='Duration (mins)', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        d_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        body.add_widget(d_in)
+        
+        err = QLabel(text='', size=10, color=C['danger'], size_hint_y=None, height=dp(20))
+        body.add_widget(err)
+        
+        p = [None]
+        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(40))
+        cb = QBtn(text='Cancel', bg=C['card3'])
+        sb = QBtn(text='Save', bg=C['success'])
+        
+        def _save(*_):
+            name = n_in.text.strip()
+            try:
+                dur = int(d_in.text.strip())
+            except:
+                err.text = "Duration must be a valid number."
+                return
+            
+            if not name or dur <= 0:
+                err.text = "Invalid name or duration."
+                return
+                
+            r_data = state['tb_routines'][self.current_routine_name]
+            block = next((b for b in r_data['blocks'] if b['name'] == self.current_block_name), None)
+            
+            block.setdefault('activities', []).append({
+                "name": name,
+                "duration": dur,
+                "mva": None,
+                "is_anchor": False,
+                "completed": False
+            })
+            save_data(["structure"])
+            p[0].dismiss()
+            self.on_enter_refresh()
+            
+        cb.bind(on_press=lambda *_: p[0].dismiss())
+        sb.bind(on_press=_save)
+        row.add_widget(cb); row.add_widget(sb)
+        body.add_widget(row)
+        
+        p[0] = make_popup('Add Activity', body, (0.8, 0.55))
+        p[0].open()
+
+    def _mva_popup(self, act):
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+        
+        body.add_widget(QLabel(text='MVA Name (Minimum Viable Alternative)', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        n_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        if act.get('mva'): n_in.text = act['mva']['name']
+        body.add_widget(n_in)
+        
+        body.add_widget(QLabel(text='MVA Duration (mins)', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+        d_in = TextInput(multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+        if act.get('mva'): d_in.text = str(act['mva']['duration'])
+        body.add_widget(d_in)
+        
+        err = QLabel(text='', size=10, color=C['danger'], size_hint_y=None, height=dp(20))
+        body.add_widget(err)
+        
+        p = [None]
+        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(40))
+        cb = QBtn(text='Cancel', bg=C['card3'])
+        
+        # If an MVA exists, allow clearing it
+        clear_btn = QBtn(text='Clear', bg=C['danger']) if act.get('mva') else None
+        
+        sb = QBtn(text='Save', bg=C['success'])
+        
+        def _save(*_):
+            name = n_in.text.strip()
+            try:
+                dur = int(d_in.text.strip())
+            except:
+                err.text = "Duration must be a valid number."
+                return
+            
+            if not name or dur <= 0:
+                err.text = "Invalid name or duration."
+                return
+                
+            act['mva'] = {"name": name, "duration": dur}
+            save_data(["structure"])
+            p[0].dismiss()
+            self.on_enter_refresh()
+            
+        def _clear(*_):
+            act['mva'] = None
+            save_data(["structure"])
+            p[0].dismiss()
+            self.on_enter_refresh()
+            
+        cb.bind(on_press=lambda *_: p[0].dismiss())
+        sb.bind(on_press=_save)
+        
+        row.add_widget(cb)
+        if clear_btn:
+            clear_btn.bind(on_press=_clear)
+            row.add_widget(clear_btn)
+        row.add_widget(sb)
+        body.add_widget(row)
+        
+        p[0] = make_popup('Edit MVA', body, (0.8, 0.55))
+        p[0].open()
+
+    def _delete_routine_prompt(self, *_):
+        def _do_del():
+            state['tb_routines'].pop(self.current_routine_name, None)
+            if state.get('tb_today_override') == self.current_routine_name:
+                state['tb_today_override'] = None
+            save_data(["structure"])
+            if sm_ref:
+                sm_ref.current = 'time_block'
+        confirm_popup('Delete Routine', f'Are you sure you want to delete routine "{self.current_routine_name}"?', _do_del)
+
+    def _delete_block_prompt(self, block_name):
+        def _do_del():
+            r_data = state['tb_routines'][self.current_routine_name]
+            r_data['blocks'] = [b for b in r_data['blocks'] if b['name'] != block_name]
+            save_data(["structure"])
+            self.on_enter_refresh()
+        confirm_popup('Delete Block', f'Delete block "{block_name}" and all its activities?', _do_del)
+
+    def _delete_activity(self, idx):
+        def _do_del():
+            r_data = state['tb_routines'][self.current_routine_name]
+            block = next((b for b in r_data['blocks'] if b['name'] == self.current_block_name), None)
+            if block and idx < len(block['activities']):
+                block['activities'].pop(idx)
+                save_data(["structure"])
+                self.on_enter_refresh()
+        confirm_popup('Delete Activity', 'Delete this activity?', _do_del)
+
+    def on_pre_enter(self): self.on_enter_refresh()
+    
+# ═══════════════════════════════════════════════════════════
 # MAIN ENTRY
 # ═══════════════════════════════════════════════════════════
 def get_main_widget():
@@ -4661,7 +5451,8 @@ def get_main_widget():
     for Scr in [HomeScreen, TodayScreen, RoutinesScreen, WeeklyScreen,
                 DayEditorScreen, PomodoroScreen, SelfStudyScreen, ExamsScreen,
                 ActivitySetsScreen, SpacedRepetitionScreen,
-                SyncScreen, ScreenSaverScreen]:
+                SyncScreen, ScreenSaverScreen, CurrentBlockScreen, 
+                TimeBlockScreen, TimeBlockEditorScreen, BlockStudyScreen]:
         sm_ref.add_widget(Scr())
 
     sidebar_ref = Sidebar(sm_ref)
