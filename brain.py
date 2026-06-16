@@ -19,8 +19,8 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
-from kivy.core.text import LabelBase
-LabelBase.register(name='Icons', fn_regular='material-icons.ttf')
+#from kivy.core.text import LabelBase
+#LabelBase.register(name='Icons', fn_regular='material-icons.ttf')
 from kivy.uix.button import Button
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
@@ -428,6 +428,8 @@ def check_daily_reset():
 
 def check_streak_status():
     """Use a streak freeze if the user missed a day, otherwise break the streak."""
+    check_weekly_reset()  # Ensure Sunday's freeze is granted before checking
+    
     current_streak = int(state.get('current_streak', 0) or 0)
     last_streak = state.get('last_streak_date')
     if current_streak == 0 or not last_streak:
@@ -440,14 +442,18 @@ def check_streak_status():
     diff = (today - last_date).days
     if diff <= 1:
         return
+        
+    missed_days = diff - 1
     freezes = int(state.get('streak_freezes', 0) or 0)
-    if freezes > 0:
-        state['streak_freezes'] = freezes - 1
+    
+    if freezes >= missed_days:
+        state['streak_freezes'] = freezes - missed_days
         state['last_streak_date'] = (today - timedelta(days=1)).strftime('%Y-%m-%d')
         save_data(["study"])
         _brain_log(f"Streak freeze used; streak preserved at {state.get('current_streak')} days")
     else:
         state['current_streak'] = 0
+        state['streak_freezes'] = 0  # Clear any insufficient freezes
         save_data(["study"])
         _brain_log("Streak broken due to missed day and no freezes remaining")
 
@@ -455,6 +461,12 @@ def check_streak_status():
 def _add_study_time(seconds):
     if seconds <= 0:
         return
+    
+    # Execute background rollovers before applying new study time
+    check_weekly_reset()
+    check_daily_reset()
+    check_streak_status()
+    
     mins = round(seconds / 60)
     state['today_study_time']             = state.get('today_study_time', 0) + mins
     state['total_time_studied_this_week'] = state.get('total_time_studied_this_week', 0) + mins
