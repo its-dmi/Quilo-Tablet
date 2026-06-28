@@ -1,9 +1,12 @@
 # Quilo-Tablet
 Turn your old android tablet into a customizable dashboard using python!
 
-v0.2.0-alpha
-Release - 14 June 2026
-A big update! I added time-block routine maker and block-study, which I originally added to Quilo (github.com/its-dmi/Quilo).
+v0.3.0-alpha
+Release - 29 June 2026
+Third major update!
+Remove HUGE amount of unused code,
+Tweeked performance and did bug fixes.
+Changed indefinite timer system to allow momentum building for studying.
 
 
 The whole program is ran by a "main loader" that is created by turning a python program, that uses kivy library, into an apk using buildozer.
