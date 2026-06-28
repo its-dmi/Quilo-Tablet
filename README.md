@@ -7,6 +7,7 @@ Third major update!
 Remove HUGE amount of unused code,
 Tweeked performance and did bug fixes.
 Changed indefinite timer system to allow momentum building for studying.
+You can now make the bootloader into a launcher using the intent_filters.xml, after replacing the android tablet's os launcher.
 
 
 The whole program is ran by a "main loader" that is created by turning a python program, that uses kivy library, into an apk using buildozer.
