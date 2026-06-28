@@ -110,9 +110,6 @@ state = {
     'routine_schedules':            {},
     'day_groups':                   {},
     'exams':                        [],
-    'activity_sets':                {},
-    'super_sets':                   {},
-    'set_used_activities':          {},
     'current_streak':               0,
     'longest_streak':               0,
     'last_streak_date':             None,
@@ -123,14 +120,10 @@ state = {
     'sr_items':                     [],
     'exam_todos':                   {},
     'mini_todos':                   [],
-    'daily_task_completions':       {},
     'sr_last_processed_date':       '',
     'screensaver_mode': 'normal',   # 'disabled' | 'normal'
-    'study_activities': {},         # {routine: {day_or_group: [time_ranges]}}
     'last_weekly_reset':            '',
     'streak_freezes':               0,
-    'last_reset_date':              '',
-    'study_block_completions':      {},
     'tb_routines':                  {},  # Seeded as an empty dictionary
     'tb_today_override':            None,
 }
@@ -169,7 +162,9 @@ def suspend_bg():
 def resume_bg():
     """Restart all registered background events (screensaver leave)."""
     for name, (func, interval) in _bg_registry.items():
-        _bg_events[name] = Clock.schedule_interval(func, interval)
+        # Prevent exponential duplication on screen navigation
+        if name not in _bg_events:
+            _bg_events[name] = Clock.schedule_interval(func, interval)
 
 pomo_state = {
     'running':     False,
@@ -180,28 +175,9 @@ pomo_state = {
     'timer_type':          '25/5',
     'custom_work_secs':    25 * 60,
     'custom_break_secs':    5 * 60,
-    # Alert: flashing red screensaver when a pomo phase ends
     'alert':               False,
-    'alert_phase':         '',   # e.g. 'Work Complete!' or 'Break Over!'
-}
-
-makeup_state = {
-    'active':         False,
-    'block':          None,   # points to a completion-record dict
-    'remaining_secs': 0,
-    'total_secs':     0,
-    'running':        False,
-    'paused':         True,
-    'completed':      False,
-    '_saved_secs':    0,      # already committed to today_study_time
-}
-_mu_clock_ev = [None]
-
-study_state = {
-    'running': False,
-    'paused':  False,
-    'elapsed': 0,      # accumulated seconds this session
-    '_wall':   0.0,    # wall-clock time of last start/resume
+    'alert_phase':         '',
+    'ss_accumulated':      0,    # New: tracks the +5, +10 label for Self Study
 }
 
 sm_ref      = None
@@ -230,20 +206,17 @@ def _on_screen_change(sm_instance, new_screen_name):
         if sm_ref and sm_ref.has_screen('home'):
             h = sm_ref.get_screen('home')
             if hasattr(h, '_update_stats'): h._update_stats(0)
-    # Avoid explicit garbage collection here to reduce UI stutters on older tablets.
-    # Let Python's GC run automatically unless memory pressure becomes observable.
-    # gc.collect()
 
 _IMPORT_KEYS = ['routines', 'current_routine', 'routine_schedules',
-                'day_groups', 'exams', 'activity_sets', 'super_sets',
-                'set_used_activities', 'current_streak', 'longest_streak',
+                'day_groups', 'exams',
+                'current_streak', 'longest_streak',
                 'last_streak_date', 'weekly_goal_hours', 'today_study_time',
                 'last_reset_date', 'total_time_studied_this_week',
                 'routines_enabled', 'screensaver_mode',
                 'last_weekly_reset', 'streak_freezes', 'exam_todos', 'mini_todos',
-                'daily_task_completions', 'sr_items', 'sr_last_processed_date',
-                'study_activities', 'study_block_completions',
-                'tb_routines', 'tb_today_override', 'block_study_categories']
+                'sr_items', 'sr_last_processed_date',
+                'tb_routines', 'tb_today_override',
+                'block_study_categories',]
 
 # ═══════════════════════════════════════════════════════════
 # DATA
@@ -258,7 +231,6 @@ def _brain_log(msg: str) -> None:
             f.write(line + "\n")
     except Exception:
         pass
-
 
 def ensure_data_file() -> bool:
     """
@@ -285,7 +257,6 @@ def ensure_data_file() -> bool:
         _brain_log(f"ensure_data_file FAILED: {e}")
         return False
 
-
 def load_data():
     if not os.path.exists(DATA_FILE):
         auto_import_check()
@@ -305,7 +276,6 @@ def load_data():
     state.setdefault('tb_routines', {})
     state.setdefault('tb_today_override', None)
     state.setdefault('mini_todos', [])
-    state.setdefault('daily_task_completions', {})
     state.setdefault('sr_items', [])
     state.setdefault('streak_freezes', 0)
     # One-time migration from legacy spaced_repetition.json
@@ -401,7 +371,7 @@ def check_weekly_reset():
         return
     state['total_time_studied_this_week'] = 0
     state['last_weekly_reset']            = last_sunday_str
-    state['streak_freezes']               = 1
+    state['streak_freezes']               = 2
     save_data(["study"])
     print(f"[Quilo] Weekly study total reset for week of {last_sunday_str}")
 
@@ -411,6 +381,7 @@ def check_daily_reset():
         return
     state['today_study_time'] = 0
     state['last_reset_date'] = today_str
+    state['tb_today_override'] = None  # 🔄 Clear temporary routine override
     # Reset daily recurring todos so they re-appear every day
     try:
         changed = False
@@ -422,9 +393,8 @@ def check_daily_reset():
             save_data(['todos'])
     except Exception:
         pass
-    save_data(["study"])
+    save_data(["study", "structure"])  # 🔄 Ensure the override clear syncs
     print(f"[Quilo] Daily study time reset for {today_str}")
-
 
 def check_streak_status():
     """Use a streak freeze if the user missed a day, otherwise break the streak."""
@@ -457,7 +427,6 @@ def check_streak_status():
         save_data(["study"])
         _brain_log("Streak broken due to missed day and no freezes remaining")
 
-
 def _add_study_time(seconds):
     if seconds <= 0:
         return
@@ -484,30 +453,7 @@ def _add_study_time(seconds):
             state['longest_streak'] = max(
                 state.get('longest_streak', 0),
                 state.get('current_streak', 0))
-    _distribute_study_time_to_blocks()
     save_data()
-
-def study_pause_toggle():
-    if not study_state['running']:
-        return
-    if study_state['paused']:
-        study_state['paused'] = False
-        study_state['_wall']  = time.time()
-    else:
-        study_state['elapsed'] += int(time.time() - study_state['_wall'])
-        study_state['paused']   = True
-
-def study_stop_and_save():
-    if not study_state['running']:
-        return 0
-    if not study_state['paused']:
-        study_state['elapsed'] += int(time.time() - study_state['_wall'])
-    elapsed = study_state['elapsed']
-    study_state.update(running=False, paused=False, elapsed=0, _wall=0.0)
-    if elapsed > 0:
-        _add_study_time(elapsed)
-        save_data(["study"])  # ensure flush even if _add_study_time path skipped
-    return elapsed
 
 def import_from_file(path):
     if not os.path.exists(path):
@@ -526,11 +472,12 @@ def import_from_file(path):
         _GROUPS = {
             "study":     ["today_study_time", "total_time_studied_this_week",
                           "current_streak", "longest_streak", "last_streak_date",
-                          "last_reset_date", "last_weekly_reset", "streak_freezes", "study_block_completions"],
+                          "last_reset_date", "last_weekly_reset", "streak_freezes"],
             "structure": ["routines", "routines_enabled", "routine_schedules",
-                          "day_groups", "exams", "activity_sets", "super_sets",
-                          "study_activities", "set_used_activities"],
-            "todos":     ["exam_todos", "mini_todos", "daily_task_completions"],
+                          "day_groups", "exams",
+                          "tb_routines", "tb_today_override",
+                          "block_study_categories",],
+            "todos":     ["exam_todos", "mini_todos",],
             "sr":        ["sr_items", "sr_last_processed_date"],
             "settings":  ["weekly_goal_hours", "screensaver_mode"],
         }
@@ -615,7 +562,6 @@ def import_from_file(path):
     except Exception as e:
         return False, f"Import failed:\n{str(e)}"
 
-
 def _save_with_ts(ts_override: dict):
     """Save state to disk with a specific _ts dict (used after merging imports)."""
     try:
@@ -628,28 +574,6 @@ def _save_with_ts(ts_override: dict):
         _saved_ts = dict(ts_override)    
     except Exception as e:
         print(f"[Quilo] _save_with_ts error: {e}")
-
-def export_to_file(path):
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        
-        # 1. Build the base data package from state keys
-        d = {k: state[k] for k in _IMPORT_KEYS}
-        
-        # 2. Inject critical sync metadata required by the import engine
-        d['last_modified'] = datetime.now().isoformat()
-        d['_ts'] = dict(_saved_ts)
-        
-        # 3. Sign the export payload to ensure cryptographic compatibility
-        signed_d = _sign_quilo(d)
-        
-        with open(path, 'w') as f:
-            json.dump(signed_d, f, indent=2)
-            
-        return True, (f"Saved to:\n{path}\n\n"
-                      f"On your PC run:\n  adb pull {path}")
-    except Exception as e:
-        return False, f"Export failed:\n{str(e)}"
 
 def auto_import_check():
     if not os.path.exists(IMPORT_FILE):
@@ -702,7 +626,7 @@ def _check_sync_push(dt):
         if ok:
             _auto_import_sr()
             if sm_ref:
-                for n in ['today', 'home', 'exams', 'spaced_rep', 'activity_sets']:
+                for n in ['today', 'home', 'exams', 'spaced_rep']:
                     if sm_ref.has_screen(n) and sm_ref.current == n:
                         s = sm_ref.get_screen(n)
                         if hasattr(s, 'on_enter_refresh'):
@@ -744,7 +668,6 @@ def _save_sr_file(items, last_processed_date=None):
         state['sr_last_processed_date'] = last_processed_date
     save_data(['sr'])
 
-
 def _auto_import_sr():
     """Legacy: merge spaced_repetition_import.json into quilo_data if present."""
     if not os.path.exists(SR_IMPORT_FILE):
@@ -764,7 +687,6 @@ def _auto_import_sr():
         print("[Quilo] Merged legacy SR import into quilo_data.json")
     except Exception as e:
         print(f"[Quilo] SR import error: {e}")
-
 
 def _sr_process_missed():
     today     = datetime.now().date()
@@ -803,7 +725,6 @@ def _auto_show_sr_review(dt):
         _sr_pending_nudge[0] = True
         return
     Clock.schedule_once(lambda dt2: _show_sr_nudge_if_due(), 0.4)
-
 
 def _show_sr_nudge_if_due():
     global sm_ref
@@ -957,20 +878,6 @@ def get_current_tb_block():
                 return b
     return None
 
-def get_upcoming_exams(limit=5):
-    today = datetime.now().date()
-    result = []
-    for e in state['exams']:
-        try:
-            d  = datetime.strptime(e['date'], '%Y-%m-%d').date()
-            du = (d - today).days
-            if du >= 0:
-                result.append((du, e))
-        except:
-            pass
-    result.sort(key=lambda x: x[0])
-    return result[:limit]
-
 def _ensure_one_routine_enabled(just_disabled: str) -> None:
     """
     Called after toggling a routine OFF.
@@ -992,28 +899,6 @@ def exam_urgency_color(days_until):
     if days_until <= 10: return C['cyan']
     return C['success']
 
-def resolve_activity_name(act_entry):
-    name = act_entry.get('activity', '')
-    if name in state['activity_sets']:
-        if not act_entry.get('_resolved'):
-            act_entry['_resolved'] = get_next_from_set(name)
-        return f"{act_entry['_resolved']}  [{name}]"
-    if name in state['super_sets']:
-        return f"[SS] {name}"
-    return name
-
-def get_next_from_set(set_name):
-    acts = state['activity_sets'].get(set_name, {}).get('activities', [])
-    if not acts: return set_name
-    used = state['set_used_activities'].get(set_name, [])
-    available = [a for a in acts if a not in used]
-    if not available:
-        state['set_used_activities'][set_name] = []
-        available = acts[:]
-    chosen = random.choice(available)
-    state['set_used_activities'].setdefault(set_name, []).append(chosen)
-    return chosen
-
 # ═══════════════════════════════════════════════════════════
 # STYLED BASE WIDGETS
 # ═══════════════════════════════════════════════════════════
@@ -1031,9 +916,7 @@ def _apply_bg(widget, color, radius=0):
             else:
                 Rectangle(pos=w.pos, size=w.size)
                 
-    # Optimization: Use 'size' only. Most widgets don't change 'pos' 
-    # without also triggering a layout resize.
-    widget.bind(size=_draw) 
+    widget.bind(pos=_draw, size=_draw) 
     _draw(widget)
 
 class Sp(Widget):
@@ -1320,7 +1203,6 @@ class CircleTimerWidget(FloatLayout):
         self._phase_lbl.pos       = (cx - lw / 2, cy - lh / 2 - sh + dp(2))
         self._phase_lbl.text_size = (lw, None)
 
-
 class ActivityOnlyBar(ButtonBehavior, BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation='horizontal', spacing=dp(10),
@@ -1471,21 +1353,32 @@ class RotatingStatusBar(BoxLayout):
         self._icon.color = color
         self._top.text  = item['top']
         self._sub.text  = item['sub']
-        self._strip.canvas.clear()
-        with self._strip.canvas:
-            Color(*color)
-            RoundedRectangle(pos=self._strip.pos, size=self._strip.size,
-                             radius=[dp(3)])
+        
+        # The updated _rs function handles it safely and dynamically.
         _rs(self._strip, color)
+        
         dots = ''.join('*' if i == idx else 'o'
                        for i in range(len(self._items)))
         self._dots.text = dots
 
 def _rs(widget, color):
-    widget.canvas.clear()
-    with widget.canvas:
-        Color(*color)
-        RoundedRectangle(pos=widget.pos, size=widget.size, radius=[dp(3)])
+    # Store the dynamic color so the draw function can reference it
+    widget._rs_color = color
+    
+    # Only create the binding once per widget
+    if not getattr(widget, '_rs_bound', False):
+        def _draw(w, *_):
+            w.canvas.clear()
+            with w.canvas:
+                Color(*w._rs_color)
+                RoundedRectangle(pos=w.pos, size=w.size, radius=[dp(3)])
+                
+        widget.bind(pos=_draw, size=_draw)
+        widget._rs_draw = _draw
+        widget._rs_bound = True
+        
+    # Trigger the redraw with the new color
+    widget._rs_draw(widget)
 
 def _force_card_color(card, color):
     """Instantly update a Card's background color."""
@@ -1499,85 +1392,22 @@ def _force_card_color(card, color):
 # STUDY BLOCK HELPERS
 # ═══════════════════════════════════════════════════════════
 def parse_24h_range(time_str):
-    """'07:00 - 09:00' → (start_dt, end_dt, duration_mins) or None."""
+    """'07:00 - 09:00' or '1pm - 3pm' → (start_dt, end_dt, duration_mins) or None."""
     try:
-        parts = re.split(r'\s*[-–—]\s*', time_str.strip())
-        if len(parts) != 2:
+        # Route the string through the robust parser that handles AM/PM natively
+        s, e = parse_time_range(time_str)
+        if not s or not e:
             return None
-        def pt(s):
-            h, m = map(int, s.strip().split(':'))
-            return datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
-        s, e = pt(parts[0]), pt(parts[1])
+            
         dur = int((e - s).total_seconds() / 60)
+        
+        # Handle overnight blocks (e.g., 11:00 pm - 1:00 am)
         if dur <= 0:
             dur += 24 * 60
+            
         return s, e, dur
     except:
         return None
-
-def get_today_study_blocks():
-    """All study blocks for today sorted by start time."""
-    today = today_name()
-    blocks = []
-    for routine, days in state.get('study_activities', {}).items():
-        for time_str in days.get(today, []):
-            parsed = parse_24h_range(time_str)
-            if parsed:
-                s, e, dur = parsed
-                blocks.append({'routine': routine, 'day': today,
-                                'time': time_str, 'duration_mins': dur})
-    def _key(b):
-        try:
-            return datetime.strptime(b['time'].split('-')[0].strip(), '%H:%M').time()
-        except:
-            from datetime import time as _t; return _t.max
-    blocks.sort(key=_key)
-    return blocks
-
-def _block_sort_key(rec):
-    try:
-        return datetime.strptime(rec['time'].split('-')[0].strip(), '%H:%M').time()
-    except:
-        from datetime import time as _t; return _t.max
-
-def get_today_completions():
-    """Get/initialise today's study-block completion records."""
-    today_str = datetime.now().date().strftime('%Y-%m-%d')
-    comps = state.setdefault('study_block_completions', {})
-    existing = comps.setdefault(today_str, [])
-    active_blocks = get_today_study_blocks()
-    active_times = {b['time'] for b in active_blocks}
-    existing[:] = [r for r in existing if r['time'] in active_times]
-    existing_times = {r['time'] for r in existing}
-    for b in get_today_study_blocks():
-        if b['time'] not in existing_times:
-            existing.append({'routine': b['routine'], 'day': b['day'],
-                             'time': b['time'], 'duration_mins': b['duration_mins'],
-                             'completed': False, 'filled_mins': 0, 'method': None})
-            existing_times.add(b['time'])
-    return existing
-
-def _distribute_study_time_to_blocks():
-    """Fill today's study blocks sequentially from today_study_time."""
-    recs = get_today_completions()
-    if not recs:
-        return
-    remaining = state.get('today_study_time', 0)
-    for rec in sorted(recs, key=_block_sort_key):
-        if remaining <= 0:
-            if not rec['completed']:
-                rec['filled_mins'] = 0
-            continue
-        if rec['completed']:
-            remaining = max(0, remaining - rec['duration_mins'])
-        else:
-            fill = min(remaining, rec['duration_mins'])
-            rec['filled_mins'] = fill
-            remaining -= fill
-            if fill >= rec['duration_mins']:
-                rec['completed'] = True
-                if not rec.get('method'):
-                    rec['method'] = 'normal'
 
 def _cleanup_past_exams():
     """Remove exams whose date has already passed (called at midnight)."""
@@ -1607,174 +1437,6 @@ def choice_popup(title, msg, yes_text, no_text, on_yes, on_no=None, danger=False
     n_btn.bind(on_press=_no); y_btn.bind(on_press=_yes)
     row.add_widget(n_btn); row.add_widget(y_btn); body.add_widget(row)
     p[0] = make_popup(title, body, (0.76, 0.40)); p[0].open()
-
-# ═══════════════════════════════════════════════════════════
-# MAKEUP STUDY TIMER ENGINE
-# ═══════════════════════════════════════════════════════════
-def makeup_start():
-    if not makeup_state['block'] or makeup_state['completed']:
-        return
-    makeup_state['running'] = True
-    makeup_state['paused']  = False
-    makeup_state['_wall_time'] = time.time()
-    if _mu_clock_ev[0]:
-        try: _mu_clock_ev[0].cancel()
-        except: pass
-    _mu_clock_ev[0] = Clock.schedule_interval(_mu_tick, 1)
-
-def makeup_pause_toggle():
-    if not makeup_state['running']:
-        return
-    if makeup_state['paused']:
-        makeup_state['paused'] = False
-        makeup_state['_wall_time'] = time.time()
-        _mu_clock_ev[0] = Clock.schedule_interval(_mu_tick, 1)
-    else:
-        makeup_state['paused'] = True
-        if _mu_clock_ev[0]:
-            try: _mu_clock_ev[0].cancel()
-            except: pass
-            _mu_clock_ev[0] = None
-        _mu_save_partial()
-
-def _mu_save_partial():
-    elapsed = makeup_state['total_secs'] - makeup_state['remaining_secs']
-    already = makeup_state.get('_saved_secs', 0)
-    to_add  = elapsed - already
-    if to_add > 0:
-        _add_study_time(to_add)
-        makeup_state['_saved_secs'] = elapsed
-
-def makeup_stop_and_return():
-    global sm_ref
-    if _mu_clock_ev[0]:
-        try: _mu_clock_ev[0].cancel()
-        except: pass
-        _mu_clock_ev[0] = None
-    _mu_save_partial()
-    makeup_state.update(active=False, running=False, paused=True, completed=False,
-                        block=None, remaining_secs=0, total_secs=0, _saved_secs=0)
-    if sm_ref:
-        sm_ref.current = 'pomodoro'
-        p = sm_ref.get_screen('pomodoro')
-        if hasattr(p, '_refresh_mu_section'):
-            Clock.schedule_once(lambda dt: p._refresh_mu_section(), 0.05)
-
-def _mu_tick(dt):
-    if makeup_state['paused'] or not makeup_state['running']:
-        return
-    now = time.time()
-    dt_real = now - makeup_state.get('_wall_time', now)
-    makeup_state['_wall_time'] = now
-    makeup_state['remaining_secs'] = max(0, makeup_state['remaining_secs'] - dt_real)
-    if makeup_state['remaining_secs'] <= 0:
-        _mu_complete()
-
-def _mu_complete():
-    global sm_ref
-    if _mu_clock_ev[0]:
-        try: _mu_clock_ev[0].cancel()
-        except: pass
-        _mu_clock_ev[0] = None
-    makeup_state['running']   = False
-    makeup_state['completed'] = True
-    block = makeup_state['block']
-    if block:
-        block['completed']   = True
-        block['method']      = 'makeup'
-        block['filled_mins'] = block['duration_mins']
-    to_add = makeup_state['total_secs'] - makeup_state.get('_saved_secs', 0)
-    if to_add > 0:
-        _add_study_time(to_add)
-        makeup_state['_saved_secs'] = makeup_state['total_secs']
-    save_data(["structure"])
-    pomo_state['alert']       = True
-    pomo_state['alert_phase'] = 'Study Block Complete!'
-    if sm_ref:
-        ss = sm_ref.get_screen('screensaver')
-        if sm_ref.current != 'screensaver':
-            ss._prev_screen = sm_ref.current
-        sm_ref.current = 'screensaver'
-
-# ═══════════════════════════════════════════════════════════
-# STUDY BLOCK NOTIFICATIONS
-# ═══════════════════════════════════════════════════════════
-_last_study_block_notif = [None]
-
-def _check_study_block_notification(dt):
-    global sm_ref
-    if sm_ref is None or sm_ref.current == 'screensaver':
-        return
-    today = today_name()
-    today_str = datetime.now().date().strftime('%Y-%m-%d')
-    now = datetime.now()
-    recs = get_today_completions()
-    rec_map = {r['time']: r for r in recs}
-    for routine, days in state.get('study_activities', {}).items():
-        for time_str in days.get(today, []):
-            parsed = parse_24h_range(time_str)
-            if not parsed:
-                continue
-            s, e, dur = parsed
-            if not (s <= now < e):
-                continue
-            key = f'{today_str}|{routine}|{time_str}'
-            if key == _last_study_block_notif[0]:
-                return
-            rec = rec_map.get(time_str)
-            if rec and rec.get('completed'):
-                _last_study_block_notif[0] = key
-                continue
-            _last_study_block_notif[0] = key
-            _show_study_block_popup(routine, time_str, dur, rec)
-            return
-
-def _show_study_block_popup(routine, time_str, dur_mins, rec):
-    h_d, m_d = divmod(dur_mins, 60)
-    dur_str = f'{h_d}h {m_d}m' if h_d else f'{m_d}m'
-    body = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(20))
-    _apply_bg(body, get_color_from_hex('#06101fff'))
-    body.add_widget(QLabel(text='Study Block', size=11, bold=True, color=C['cyan'],
-                           halign='center', size_hint_y=None, height=dp(22)))
-    body.add_widget(QLabel(text=time_str, size=24, bold=True, halign='center',
-                           size_hint_y=None, height=dp(40)))
-    body.add_widget(QLabel(text=f'Duration: {dur_str}  ·  {routine}',
-                           size=11, color=C['text2'], halign='center',
-                           size_hint_y=None, height=dp(22)))
-    p = [None]
-    row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-    d_btn = QBtn(text='Dismiss',              bg=C['card3'],  size=13)
-    s_btn = QBtn(text='Start Make-up Timer',  bg=C['cyan'],   size=13)
-    def _start_mu(*_):
-        p[0].dismiss()
-        if rec is not None:
-            _activate_makeup_for_block(rec)
-    d_btn.bind(on_press=lambda *_: p[0].dismiss())
-    s_btn.bind(on_press=_start_mu)
-    row.add_widget(d_btn); row.add_widget(s_btn); body.add_widget(row)
-    p[0] = make_popup('Study Time!', body, (0.74, 0.46))
-    p[0].open()
-    Clock.schedule_once(lambda dt2: p[0].dismiss() if p[0] else None, 12)
-
-def _activate_makeup_for_block(rec):
-    global sm_ref
-    filled = rec.get('filled_mins', 0)
-    remaining_needed = max(1, rec['duration_mins'] - filled)
-    total_secs = remaining_needed * 60
-    makeup_state.update(active=True, block=rec, total_secs=total_secs,
-                        remaining_secs=total_secs, running=False, paused=True,
-                        completed=False, _saved_secs=0)
-    if sm_ref:
-        pomo_state['timer_type'] = 'mu'
-        sm_ref.current = 'pomodoro'
-        pomo = sm_ref.get_screen('pomodoro')
-        if hasattr(pomo, '_set_type'):
-            Clock.schedule_once(lambda dt: pomo._set_type('mu'), 0.05)
-        def _go_ss(dt):
-            ss = sm_ref.get_screen('screensaver')
-            ss._prev_screen = 'pomodoro'
-            sm_ref.current = 'screensaver'
-        Clock.schedule_once(_go_ss, 0.25)
 
 # ═══════════════════════════════════════════════════════════
 # ACTIVITY NOTIFICATIONS
@@ -1853,6 +1515,9 @@ class HomeScreen(Screen):
             self._build()
             self._built = True
         self._status._rebuild()
+        # Force the time-block bar to update immediately when viewing Home
+        if hasattr(self, '_activity_bar'):
+            self._activity_bar._rebuild()
 
     def _build(self):
         rb = self.root_box
@@ -2029,264 +1694,6 @@ class HomeScreen(Screen):
         self.on_enter_refresh()
 
 # ═══════════════════════════════════════════════════════════
-# SYNC SCREEN
-# ═══════════════════════════════════════════════════════════
-class SyncScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='sync', **kw)
-        self.root_box = BoxLayout(orientation='vertical')
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-        self._info_card = None
-        self._path_ti   = None
-        self._build()
-
-    def _build(self):
-        rb = self.root_box
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(14), dp(10)])
-        _apply_bg(hdr, C['card2'])
-        hdr.add_widget(QLabel(text='Sync  -  Data', size=17, bold=True))
-        rb.add_widget(hdr)
-
-        sv   = ScrollView()
-        grid = GridLayout(cols=1, spacing=dp(14), padding=[dp(14), dp(14)],
-                          size_hint_y=None)
-        grid.bind(minimum_height=grid.setter('height'))
-        sv.add_widget(grid)
-
-        info = Card(color=get_color_from_hex('#0d1a0eff'), radius=14, pad=dp(14),
-                    orientation='vertical', spacing=dp(6),
-                    size_hint_y=None, height=dp(130))
-        info.add_widget(QLabel(text='Auto-Sync Active', size=15, bold=True,
-                               color=C['success']))
-        info.add_widget(QLabel(
-            text='This tablet auto-imports from the laptop whenever\n'
-                 'quilo_import.json is newer than quilo_data.json.\n'
-                 'The laptop pushes data here via adb after every save.',
-            size=11, color=C['text2']))
-        grid.add_widget(info)
-
-        imp = Card(color=C['card'], radius=14, pad=dp(14),
-                   orientation='vertical', spacing=dp(10),
-                   size_hint_y=None, height=dp(200))
-        imp.add_widget(QLabel(text='Force Import  (Laptop -> Tablet)',
-                              size=15, bold=True, color=C['accent']))
-        imp.add_widget(QLabel(
-            text='If auto-sync missed, push from laptop:\n'
-                 '  adb push quilo_data.json \\\n'
-                 '    /sdcard/Quilo/quilo_import.json\n'
-                 '  adb push spaced_repetition.json \\\n'
-                 '    /sdcard/Quilo/spaced_repetition_import.json\n'
-                 'Then tap Force Import.',
-            size=11, color=C['text2']))
-        ib = QBtn(text='Force Import Now', bg=C['success'], h=dp(46), radius=10)
-        ib.bind(on_press=self._do_import)
-        imp.add_widget(ib)
-        grid.add_widget(imp)
-
-        self._info_card = Card(color=C['card2'], radius=12, pad=dp(14),
-                               orientation='vertical', spacing=dp(4),
-                               size_hint_y=None, height=dp(110))
-        grid.add_widget(self._info_card)
-        self._update_info()
-        rb.add_widget(sv)
-
-    def _do_import(self, *_):
-        path = (self._path_ti.text.strip() if self._path_ti else IMPORT_FILE) or IMPORT_FILE
-        ok, msg = import_from_file(path)
-        info_popup('Import ' + ('Complete' if ok else 'Failed'), msg)
-        if ok:
-            self._update_info()
-            _auto_import_sr()
-            for n in ['today', 'routines', 'exams', 'activity_sets', 'home', 'spaced_rep']:
-                if sm_ref.has_screen(n):
-                    s = sm_ref.get_screen(n)
-                    if hasattr(s, 'on_enter_refresh'):
-                        s.on_enter_refresh()
-
-    def _update_info(self):
-        if not self._info_card: return
-        self._info_card.clear_widgets()
-        self._info_card.add_widget(
-            QLabel(text='[i]  Current Data Summary', size=12, bold=True))
-        self._info_card.add_widget(QLabel(
-            text=(f'  Routines:      {len(state["routines"])}\n'
-                  f'  Exams:         {len(state["exams"])}\n'
-                  f'  Activity Sets: {len(state["activity_sets"])}\n'
-                  f'  Super Sets:    {len(state["super_sets"])}'),
-            size=11, color=C['text2']))
-
-    def on_enter_refresh(self): self._update_info()
-    def on_pre_enter(self): self._update_info()
-
-# ═══════════════════════════════════════════════════════════
-# SELF STUDY SCREEN
-# ═══════════════════════════════════════════════════════════
-class SelfStudyScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='self_study', **kw)
-        self.root_box = BoxLayout(orientation='vertical')
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-        self._built = False
-
-    def on_enter_refresh(self):
-        if not self._built:
-            self._build()
-            self._built = True
-        self._sync_ui()
-
-    def _build(self):
-        rb = self.root_box
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(14), dp(10)])
-        _apply_bg(hdr, C['card2'])
-        hdr.add_widget(QLabel(text='Self Study Session', size=17, bold=True,
-                              color=C['cyan']))
-        rb.add_widget(hdr)
-
-        sv    = ScrollView()
-        inner = BoxLayout(orientation='vertical', padding=[dp(20), dp(20)],
-                          spacing=dp(18), size_hint_y=None)
-        inner.bind(minimum_height=inner.setter('height'))
-        sv.add_widget(inner)
-
-        tc = Card(color=C['card'], radius=22, pad=dp(24),
-                  orientation='vertical', spacing=dp(8),
-                  size_hint_y=None, height=dp(170))
-        self._time_lbl = QLabel(text='00:00', size=72, bold=True,
-                                 color=C['cyan'], halign='center',
-                                 size_hint_y=None, height=dp(100))
-        self._status_lbl = QLabel(text='Ready to study', size=12,
-                                   color=C['text2'], halign='center',
-                                   size_hint_y=None, height=dp(22))
-        tc.add_widget(self._time_lbl)
-        tc.add_widget(self._status_lbl)
-        inner.add_widget(tc)
-
-        ctrl = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(12))
-        self._start_btn = QBtn(text='> Start',  bg=C['success'],  size=15, radius=12)
-        self._pause_btn = QBtn(text='|| Pause', bg=C['card3'],    size=15, radius=12)
-        self._stop_btn  = QBtn(text='[] Stop',  bg=C['card3'],    size=15, radius=12)
-        self._start_btn.bind(on_press=lambda *_: self._do_start())
-        self._pause_btn.bind(on_press=lambda *_: self._do_pause())
-        self._stop_btn.bind(on_press=lambda *_: self._do_stop())
-        ctrl.add_widget(self._start_btn)
-        ctrl.add_widget(self._pause_btn)
-        ctrl.add_widget(self._stop_btn)
-        inner.add_widget(ctrl)
-
-        stats = BoxLayout(size_hint_y=None, height=dp(84), spacing=dp(10))
-        c1 = Card(color=C['card'], radius=12, pad=dp(10),
-                  orientation='vertical', spacing=dp(4))
-        c1.add_widget(QLabel(text='Today Total', size=9, color=C['text2'],
-                             halign='center', size_hint_y=None, height=dp(18)))
-        self._today_lbl = QLabel(text='--', size=20, bold=True, color=C['success'],
-                                  halign='center', size_hint_y=None, height=dp(30))
-        c1.add_widget(self._today_lbl)
-
-        c2 = Card(color=C['card'], radius=12, pad=dp(10),
-                  orientation='vertical', spacing=dp(4))
-        c2.add_widget(QLabel(text='This Week', size=9, color=C['text2'],
-                             halign='center', size_hint_y=None, height=dp(18)))
-        self._week_lbl = QLabel(text='--', size=20, bold=True, color=C['cyan'],
-                                 halign='center', size_hint_y=None, height=dp(30))
-        c2.add_widget(self._week_lbl)
-
-        stats.add_widget(c1); stats.add_widget(c2)
-        inner.add_widget(stats)
-
-        inner.add_widget(QLabel(
-            text='The screen will dim after idle — timer keeps running.',
-            size=10, color=C['text3'], halign='center',
-            size_hint_y=None, height=dp(22)))
-
-        rb.add_widget(sv)
-        bg_schedule('ss_tick', self._tick, 1)
-
-    def _do_start(self):
-        if study_state['running']:
-            return
-        study_state['running'] = True
-        study_state['paused']  = False
-        study_state['_wall']   = time.time()
-        self._sync_ui()
-
-    def _do_pause(self):
-        if not study_state['running']:
-            return
-        study_pause_toggle()
-        self._sync_ui()
-
-    def _do_stop(self):
-        if not study_state['running']:
-            return
-        elapsed = study_stop_and_save()
-        self._sync_ui()
-        if elapsed > 0:
-            m, s = divmod(elapsed, 60)
-            h, m = divmod(m, 60)
-            t_str = f'{h}h {m}m {s}s' if h else f'{m}m {s}s'
-            info_popup('Session Saved', f'Great work!\nStudied for {t_str}\nAdded to your daily total.')
-
-    def _tick(self, dt):
-        # Skip canvas/label work entirely when nothing is running
-        if not study_state['running'] or study_state['paused']:
-            return
-        self._update_display()
-
-    def _elapsed_now(self):
-        if study_state['running'] and not study_state['paused']:
-            return study_state['elapsed'] + int(time.time() - study_state['_wall'])
-        return study_state['elapsed']
-
-    def _update_display(self):
-        cur = self._elapsed_now()
-        h, rem = divmod(cur, 3600)
-        m, s   = divmod(rem, 60)
-        txt = f'{h:02d}:{m:02d}:{s:02d}' if h else f'{m:02d}:{s:02d}'
-        if hasattr(self, '_time_lbl'):
-            self._time_lbl.text = txt
-
-    def _sync_ui(self):
-        self._update_display()
-        running = study_state['running']
-        paused  = study_state['paused']
-
-        if not running:
-            self._time_lbl.text  = '00:00'
-            self._time_lbl.color = C['cyan']
-            self._status_lbl.text  = 'Ready to study'
-            self._status_lbl.color = C['text2']
-            self._start_btn.text = '> Start';  self._start_btn.set_color(C['success'])
-            self._pause_btn.text = '|| Pause'; self._pause_btn.set_color(C['card3'])
-            self._stop_btn.set_color(C['card3'])
-        elif paused:
-            self._time_lbl.color   = C['warning']
-            self._status_lbl.text  = 'Paused — tap Resume to continue'
-            self._status_lbl.color = C['warning']
-            self._start_btn.text = '[ Running ]'; self._start_btn.set_color(C['card3'])
-            self._pause_btn.text = '> Resume';    self._pause_btn.set_color(C['success'])
-            self._stop_btn.set_color(C['danger'])
-        else:
-            self._time_lbl.color   = C['cyan']
-            self._status_lbl.text  = 'Session in progress...'
-            self._status_lbl.color = C['success']
-            self._start_btn.text = '[ Running ]'; self._start_btn.set_color(C['card3'])
-            self._pause_btn.text = '||  Pause';   self._pause_btn.set_color(C['warning'])
-            self._stop_btn.set_color(C['danger'])
-
-        today_mins = state.get('today_study_time', 0)
-        th, tm = divmod(int(today_mins), 60)
-        self._today_lbl.text = f'{th}h {tm}m' if th else f'{tm}m'
-        goal  = state.get('weekly_goal_hours', 40)
-        wh    = state.get('total_time_studied_this_week', 0) / 60
-        self._week_lbl.text = f'{wh:.1f}/{goal}h'
-
-    def on_pre_enter(self): self.on_enter_refresh()
-
-# ═══════════════════════════════════════════════════════════
 # SCREEN SAVER
 # ═══════════════════════════════════════════════════════════
 class ScreenSaverScreen(Screen):
@@ -2349,83 +1756,6 @@ class ScreenSaverScreen(Screen):
         self._pomo_pause_btn.bind(on_press=lambda *_: self._pomo_do_pause())
         root.add_widget(self._pomo_pause_btn)
 
-        # ── Self-study screensaver: timer + controls ──────────
-        self._ss_time_lbl = QLabel(
-            text='00:00', size=80, bold=True, color=C['cyan'],
-            halign='center', valign='middle',
-            size_hint=(None, None), width=dp(420), height=dp(110),
-            pos_hint={'center_x': 0.5, 'center_y': 0.62},
-            opacity=0)
-        root.add_widget(self._ss_time_lbl)
-
-        self._ss_status_lbl = QLabel(
-            text='Studying...', size=13, color=C['text2'],
-            halign='center', valign='middle',
-            size_hint=(None, None), width=dp(300), height=dp(28),
-            pos_hint={'center_x': 0.5, 'center_y': 0.48},
-            opacity=0)
-        root.add_widget(self._ss_status_lbl)
-
-        self._ss_pause_btn = QBtn(
-            text='||  Pause', bg=C['warning'], size=14, radius=12,
-            h=dp(54), size_hint_x=None, width=dp(158),
-            pos_hint={'center_x': 0.34, 'center_y': 0.34},
-            opacity=0, disabled=True)
-        self._ss_pause_btn.bind(on_press=lambda *_: self._ss_do_pause())
-        root.add_widget(self._ss_pause_btn)
-
-        self._ss_stop_btn = QBtn(
-            text='[] Stop+Save', bg=C['danger'], size=14, radius=12,
-            h=dp(54), size_hint_x=None, width=dp(158),
-            pos_hint={'center_x': 0.66, 'center_y': 0.34},
-            opacity=0, disabled=True)
-        self._ss_stop_btn.bind(on_press=lambda *_: self._ss_do_stop())
-        root.add_widget(self._ss_stop_btn)
-
-        # ══════════════════════════════════════════════════════
-        # MISSING MAKE-UP STUDY OVERLAY (FIX)
-        # ══════════════════════════════════════════════════════
-        self._mu_draw = Widget(
-            size_hint=(None, None), width=dp(400), height=dp(400),
-            pos_hint={'center_x': 0.5, 'center_y': 0.56}, opacity=0)
-        root.add_widget(self._mu_draw)
-
-        self._mu_ss_time_lbl = QLabel(
-            text='00:00', size=44, bold=True, color=C['cyan'],
-            halign='center', valign='middle',
-            size_hint=(None, None), width=dp(420), height=dp(110),
-            pos_hint={'center_x': 0.5, 'center_y': 0.56}, opacity=0)
-        root.add_widget(self._mu_ss_time_lbl)
-
-        self._mu_ss_block_lbl = QLabel(
-            text='', size=12, color=C['text2'],
-            halign='center', valign='middle',
-            size_hint=(None, None), width=dp(400), height=dp(24),
-            pos_hint={'center_x': 0.5, 'center_y': 0.65}, opacity=0)
-        root.add_widget(self._mu_ss_block_lbl)
-
-        self._mu_ss_status_lbl = QLabel(
-            text='Studying...', size=14, color=C['success'],
-            halign='center', valign='middle',
-            size_hint=(None, None), width=dp(300), height=dp(30),
-            pos_hint={'center_x': 0.5, 'center_y': 0.35}, opacity=0)
-        root.add_widget(self._mu_ss_status_lbl)
-
-        self._mu_ss_start_btn = QBtn(
-            text='|| Pause', bg=C['warning'], size=14, radius=12,
-            h=dp(54), size_hint_x=None, width=dp(158),
-            pos_hint={'center_x': 0.34, 'center_y': 0.24},
-            opacity=0, disabled=True)
-        self._mu_ss_start_btn.bind(on_press=lambda *_: self._mu_ss_do_start())
-        root.add_widget(self._mu_ss_start_btn)
-
-        self._mu_ss_return_btn = QBtn(
-            text='Return', bg=C['card3'], size=14, radius=12,
-            h=dp(54), size_hint_x=None, width=dp(158),
-            pos_hint={'center_x': 0.66, 'center_y': 0.24},
-            opacity=0, disabled=True)
-        self._mu_ss_return_btn.bind(on_press=lambda *_: self._mu_ss_do_return())
-        root.add_widget(self._mu_ss_return_btn)
 
         # ── Pomo ALERT ────────────────────────────────────────
         self._alert_phase_lbl = QLabel(
@@ -2464,50 +1794,6 @@ class ScreenSaverScreen(Screen):
             sm_ref.get_screen('pomodoro')._toggle_pause()
         # Button text/color syncs on next _update tick automatically       
 
-    # ── Self-study button handlers in screensaver ─────────────
-    def _ss_do_pause(self):
-        global sm_ref
-        study_pause_toggle()
-        paused = study_state['paused']
-        self._ss_pause_btn.text = '> Resume' if paused else '|| Pause'
-        self._ss_pause_btn.set_color(C['success'] if paused else C['warning'])
-        self._ss_status_lbl.text  = 'Paused' if paused else 'Studying...'
-        self._ss_status_lbl.color = C['warning'] if paused else C['text2']
-        self._ss_time_lbl.color   = C['warning'] if paused else C['cyan']
-
-    def _ss_do_stop(self):
-        global sm_ref
-        elapsed = study_stop_and_save()
-        if sm_ref:
-            sm_ref.current = 'self_study'
-            s = sm_ref.get_screen('self_study')
-            if hasattr(s, '_sync_ui'):
-                Clock.schedule_once(lambda dt: s._sync_ui(), 0.05)
-            if elapsed > 0:
-                m, sec = divmod(elapsed, 60)
-                h, m   = divmod(m, 60)
-                t_str  = f'{h}h {m}m' if h else f'{m}m {sec}s'
-                Clock.schedule_once(
-                    lambda dt, ts=t_str: info_popup('Session Saved',
-                        f'Great work!\nStudied for {ts}'), 0.2)
-
-    def _mu_ss_do_start(self):
-        if makeup_state['running'] and not makeup_state['paused']:
-            makeup_pause_toggle()
-        else:
-            if makeup_state['running']:
-                makeup_pause_toggle()   # resume
-            else:
-                makeup_start()
-
-    def _mu_ss_do_return(self):
-        global sm_ref
-        if sm_ref:
-            sm_ref.current = 'pomodoro'
-            p = sm_ref.get_screen('pomodoro')
-            if hasattr(p, '_refresh_mu_section'):
-                Clock.schedule_once(lambda dt: p._refresh_mu_section(), 0.1)
-
     def _update(self, dt):
         self._t += dt
         w = self._bg.width  or 1
@@ -2520,12 +1806,9 @@ class ScreenSaverScreen(Screen):
                 self._last_vis_key = 'alert'
                 for wgt in (self._clock_lbl, self._date_lbl, self._tap_lbl,
                             self._pomo_circle, self._pomo_hint,
-                            self._ss_time_lbl, self._ss_status_lbl,
-                            self._ss_pause_btn, self._ss_stop_btn,
                             self._pomo_pause_btn):
-                    wgt.opacity  = 0
-                self._ss_pause_btn.disabled  = True
-                self._ss_stop_btn.disabled   = True
+                    if hasattr(self, wgt.__class__.__name__):
+                        wgt.opacity  = 0
                 self._pomo_pause_btn.disabled = True
                 self._alert_phase_lbl.opacity = 1
                 self._alert_time_lbl.opacity  = 1
@@ -2544,11 +1827,8 @@ class ScreenSaverScreen(Screen):
             return
 
         # ── Determine mode ─────────────────────────────────────────────
-        mu_active  = makeup_state.get('active', False)
-        self_study = study_state['running'] or study_state['paused']
         pomo       = pomo_state['running']  or pomo_state['paused']
-        vis_key    = 'mu' if mu_active else (
-                     'ss' if self_study else ('pm' if pomo else 'clk'))
+        vis_key    = 'pm' if pomo else 'clk'    
 
         # ── Visibility — only update widgets when mode actually changes ─
         if vis_key != self._last_vis_key:
@@ -2557,17 +1837,8 @@ class ScreenSaverScreen(Screen):
             self._alert_time_lbl.opacity  = 0
             self._alert_tap_lbl.opacity   = 0
 
-            mu_v  = vis_key == 'mu'
-            ss_v  = vis_key == 'ss'
             pm_v  = vis_key == 'pm'
             clk_v = vis_key == 'clk'
-
-            self._ss_time_lbl.opacity    = 1 if ss_v else 0
-            self._ss_status_lbl.opacity  = 1 if ss_v else 0
-            self._ss_pause_btn.opacity   = 1 if ss_v else 0
-            self._ss_stop_btn.opacity    = 1 if ss_v else 0
-            self._ss_pause_btn.disabled  = not ss_v
-            self._ss_stop_btn.disabled   = not ss_v
 
             self._pomo_circle.opacity     = 1 if pm_v else 0
             self._pomo_hint.opacity       = 1 if pm_v else 0
@@ -2578,16 +1849,7 @@ class ScreenSaverScreen(Screen):
             self._date_lbl.opacity  = 1 if clk_v else 0
             self._tap_lbl.opacity   = 1 if clk_v else 0
 
-            self._mu_draw.opacity           = 1 if mu_v else 0
-            self._mu_ss_time_lbl.opacity    = 1 if mu_v else 0
-            self._mu_ss_block_lbl.opacity   = 1 if mu_v else 0
-            self._mu_ss_status_lbl.opacity  = 1 if mu_v else 0
-            self._mu_ss_start_btn.opacity   = 1 if mu_v else 0
-            self._mu_ss_return_btn.opacity  = 1 if mu_v else 0
-            self._mu_ss_start_btn.disabled  = not mu_v
-            self._mu_ss_return_btn.disabled = not mu_v
-
-            self._ss_clock_lbl.opacity = 1 if (ss_v or pm_v or mu_v) else 0
+            self._ss_clock_lbl.opacity = 1 if pm_v else 0
             if vis_key == 'clk':
                 self._last_bg_minute = -1
 
@@ -2602,73 +1864,9 @@ class ScreenSaverScreen(Screen):
         # ── Per-mode dynamic content ────────────────────────────────────
         now = datetime.now()
 
-        if vis_key == 'ss':
-            # Self-study elapsed timer
-            cur = (study_state['elapsed'] + int(time.time() - study_state['_wall'])
-                   if study_state['running'] and not study_state['paused']
-                   else study_state['elapsed'])
-            h2, rem = divmod(cur, 3600); m2, s2 = divmod(rem, 60)
-            self._ss_time_lbl.text = (f'{h2:02d}:{m2:02d}:{s2:02d}' if h2
-                                      else f'{m2:02d}:{s2:02d}')
-            if not study_state['paused']:
-                self._ss_status_lbl.text  = 'Studying...'
-                self._ss_time_lbl.color   = C['cyan']
-                self._ss_pause_btn.text   = '||  Pause'
-                self._ss_pause_btn.set_color(C['warning'])
-            # Compact clock (top)
-            self._ss_clock_lbl.text = get_efficient_time()
 
-        elif vis_key == 'pm':
+        if vis_key == 'pm':
             # Compact clock (top)
-            self._ss_clock_lbl.text = get_efficient_time()
-        elif vis_key == 'mu':
-            mu_w = self._mu_draw
-            cx = mu_w.x + mu_w.width  / 2
-            cy = mu_w.y + mu_w.height / 2
-            r  = min(mu_w.width, mu_w.height) * 0.40
-            total       = makeup_state['total_secs']
-            rem         = makeup_state['remaining_secs']
-            remain_frac = max(0.0, min(1.0, rem / total)) if total > 0 else 1.0
-            arc_col = (C['success'] if makeup_state.get('completed') else
-                       C['danger']  if remain_frac < 0.20 else
-                       C['warning'] if remain_frac < 0.50 else C['cyan'])
-            mu_w.canvas.clear()
-            with mu_w.canvas:
-                Color(*C['card3'])
-                Line(circle=(cx, cy, r), width=dp(9))
-                if remain_frac > 0.005:
-                    Color(*arc_col)
-                    a_s = 90 - 360 * (1.0 - remain_frac)
-                    Line(ellipse=(cx-r, cy-r, r*2, r*2, a_s, 90),
-                         width=dp(9), cap='round')
-            h2, r2 = divmod(int(rem), 3600); m2, s2 = divmod(r2, 60)
-            self._mu_ss_time_lbl.text  = (f'{h2:02d}:{m2:02d}:{s2:02d}' if h2
-                                           else f'{m2:02d}:{s2:02d}')
-            self._mu_ss_time_lbl.color = arc_col
-            blk = makeup_state.get('block')
-            if blk:
-                dh, dm = divmod(blk['duration_mins'], 60)
-                ds = f'{dh}h {dm}m' if dh else f'{dm}m'
-                self._mu_ss_block_lbl.text = f'{blk["time"]}  ·  {ds}  ·  {blk["routine"]}'
-            run_v, pau_v = makeup_state['running'], makeup_state['paused']
-            if makeup_state.get('completed'):
-                self._mu_ss_status_lbl.text  = 'Block Complete!  Tap to return.'
-                self._mu_ss_status_lbl.color = C['success']
-            elif not run_v:
-                self._mu_ss_status_lbl.text  = 'Tap Start to begin'
-                self._mu_ss_status_lbl.color = C['text3']
-            elif pau_v:
-                self._mu_ss_status_lbl.text  = 'Paused'
-                self._mu_ss_status_lbl.color = C['warning']
-            else:
-                self._mu_ss_status_lbl.text  = 'Studying...'
-                self._mu_ss_status_lbl.color = C['success']
-            new_lbl = ('||  Pause' if (run_v and not pau_v) else
-                       ('>  Resume' if (run_v and pau_v) else '>  Start'))
-            if self._mu_ss_start_btn.text != new_lbl:
-                self._mu_ss_start_btn.text = new_lbl
-                self._mu_ss_start_btn.set_color(
-                    C['warning'] if (run_v and not pau_v) else C['success'])
             self._ss_clock_lbl.text = get_efficient_time()
         else:
             # Plain-clock mode: big centered time + date
@@ -2704,46 +1902,24 @@ class ScreenSaverScreen(Screen):
         global sm_ref
         _reset_idle()
 
-        # ── Pomo alert: dismiss flash, return to pomodoro screen
         if pomo_state.get('alert', False):
             pomo_state['alert'] = False
             if sm_ref:
                 sm_ref.current = self._prev_screen or 'pomodoro'
             return True
 
-        # ── Makeup active ─────────────────────────────────────
-        if makeup_state.get('active', False) and not pomo_state.get('alert', False):
-            consumed = super().on_touch_down(touch)
-            if not consumed and sm_ref:
-                sm_ref.current = 'pomodoro'
-                p = sm_ref.get_screen('pomodoro')
-                if hasattr(p, '_refresh_mu_section'):
-                    Clock.schedule_once(lambda dt: p._refresh_mu_section(), 0.1)
-            return True
-
-        # ── Self-study running: touch goes to self_study screen
-        if study_state['running'] or study_state['paused']:
-            consumed = super().on_touch_down(touch)
-            if not consumed and sm_ref:
-                sm_ref.current = 'self_study'
-            return True
-
-        # ── Pomo running (not alert, not self-study): let buttons consume first ──
-        if (pomo_state['running'] or pomo_state['paused']) and not (study_state['running'] or study_state['paused']):
+        if (pomo_state['running'] or pomo_state['paused']):
             consumed = super().on_touch_down(touch)
             if not consumed and sm_ref:
                 sm_ref.current = self._prev_screen or 'pomodoro'
             return True
 
-
-        # ── Normal screensaver wake ───────────────────────────
         if sm_ref:
             sm_ref.current = self._prev_screen or 'home'
         if _sr_pending_nudge[0]:
             _sr_pending_nudge[0] = False
             Clock.schedule_once(lambda dt: _show_sr_nudge_if_due(), 1.5)
         return True
-
 
     def on_pre_enter(self):
         global sm_ref
@@ -2962,7 +2138,6 @@ class TodayScreen(Screen):
                               color=C['text2'], halign='left'))
         grid.add_widget(sep)
 
-        from kivy.uix.textinput import TextInput
         add_row = Card(color=C['card'], radius=12, pad=dp(8),
                        orientation='horizontal', spacing=dp(8),
                        size_hint_y=None, height=dp(56))
@@ -2972,7 +2147,6 @@ class TodayScreen(Screen):
                        font_size=dp(14), padding=[dp(8), dp(8)])
         add_row.add_widget(ti)
         def _do_add(*_):
-            import re
             t_raw = ti.text.strip()
             if t_raw:
                 recurrence = None
@@ -3058,7 +2232,7 @@ class TodayScreen(Screen):
 
     def _make_row(self, parent, routine, src, activity):
         time_str = activity.get('time','')
-        act_name = resolve_activity_name(activity)
+        act_name = activity.get('activity', 'Unnamed Activity')
         is_now   = is_current_time(time_str)
         done     = activity.get('completed', False)
         row = Card(color=C['green_bg'] if is_now else C['card'],
@@ -3146,375 +2320,6 @@ class TodayScreen(Screen):
     def on_pre_enter(self): self.on_enter_refresh()
 
 # ═══════════════════════════════════════════════════════════
-# ROUTINES SCREEN
-# ═══════════════════════════════════════════════════════════
-class RoutinesScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='routines', **kw)
-        self.root_box = BoxLayout(orientation='vertical')
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-
-    def on_enter_refresh(self):
-        self.root_box.clear_widgets()
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(14), dp(10)], spacing=dp(10))
-        _apply_bg(hdr, C['card2'])
-        hdr.add_widget(QLabel(text='My Routines', size=17, bold=True))
-        nb = QBtn(text='+ New Routine', bg=C['accent'], size_hint_x=None, width=dp(140), size=12)
-        nb.bind(on_press=lambda *_: self._new_dialog())
-        hdr.add_widget(nb); self.root_box.add_widget(hdr)
-        sv   = ScrollView()
-        grid = GridLayout(cols=1, spacing=dp(8), padding=[dp(10), dp(10)], size_hint_y=None)
-        grid.bind(minimum_height=grid.setter('height')); sv.add_widget(grid)
-        if not state['routines']:
-            e = Card(color=C['card'], size_hint_y=None, height=dp(140), orientation='vertical')
-            e.add_widget(QLabel(text='No routines yet.\nTap "+ New Routine" to get started.',
-                                size=14, color=C['text2'], halign='center'))
-            grid.add_widget(e)
-        else:
-            for r in state['routines']:
-                self._make_card(grid, r)
-        self.root_box.add_widget(sv)
-
-    def _make_card(self, parent, routine):
-        enabled_map = state.setdefault('routines_enabled', {})
-        is_on = enabled_map.get(routine, True)
-
-        card = Card(color=C['card'], radius=14, pad=dp(14),
-                    orientation='horizontal', spacing=dp(10),
-                    size_hint_y=None, height=dp(84))
-        info = BoxLayout(orientation='vertical', spacing=dp(6))
-        info.add_widget(QLabel(text=routine, size=16, bold=True))
-        info.add_widget(QLabel(
-            text=f'{len(state["routine_schedules"].get(routine,{}))} days/groups  -  '
-                 f'{len(state["day_groups"].get(routine,[]))} groups',
-            size=11, color=C['text2']))
-        card.add_widget(info)
-
-        btns = BoxLayout(spacing=dp(8), size_hint_x=None, width=dp(240))
-
-        tb = QBtn(text='ON' if is_on else 'OFF',
-                  bg=C['success'] if is_on else C['card3'],
-                  size=12, radius=8)
-        def _tog(b, r=routine):
-            cur = state.setdefault('routines_enabled', {}).get(r, True)
-            state['routines_enabled'][r] = not cur
-            if not state['routines_enabled'][r]:
-                _ensure_one_routine_enabled(r)
-            save_data(["structure"])
-            self.on_enter_refresh()
-        tb.bind(on_press=_tog)
-
-        ob = QBtn(text='Open',   bg=C['accent'], size=12)
-        db = QBtn(text='Delete', bg=C['danger'], size=12)
-        ob.bind(on_press=lambda *_, r=routine: self._open(r))
-        db.bind(on_press=lambda *_, r=routine: confirm_popup(
-            'Delete', f'Delete "{r}"?', lambda: self._delete(r)))
-        btns.add_widget(tb); btns.add_widget(ob); btns.add_widget(db)
-        card.add_widget(btns)
-        parent.add_widget(card)
-
-    def _open(self, name):
-        state['current_routine'] = name; save_data()
-        s = sm_ref.get_screen('weekly'); s.on_enter_refresh()
-        sm_ref.current = 'weekly'
-
-    def _delete(self, name):
-        state['routines']          = [r for r in state['routines'] if r != name]
-        state['routine_schedules'].pop(name, None)
-        state['day_groups'].pop(name, None)
-        if state['current_routine'] == name: state['current_routine'] = None
-        save_data(["structure"]); self.on_enter_refresh()
-
-    def _new_dialog(self):
-        input_popup('New Routine', 'e.g. Fall 2025, Weekly...', self._create)
-
-    def _create(self, name):
-        if name and name not in state['routines']:
-            state['routines'].append(name)
-            state['routine_schedules'].setdefault(name, {})
-            state['day_groups'].setdefault(name, [])
-            state['current_routine'] = name
-            save_data(["structure"]); self.on_enter_refresh()
-
-    def on_pre_enter(self): self.on_enter_refresh()
-
-# ═══════════════════════════════════════════════════════════
-# WEEKLY SCREEN
-# ═══════════════════════════════════════════════════════════
-class WeeklyScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='weekly', **kw)
-        self.root_box = BoxLayout(orientation='vertical')
-        self.sel_days = set()
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-
-    def on_enter_refresh(self):
-        self.root_box.clear_widgets(); self.sel_days = set()
-        r = state['current_routine']
-        if not r: return
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(10), dp(8)], spacing=dp(8))
-        _apply_bg(hdr, C['card2'])
-        bb = QBtn(text='< Back', bg=C['card3'], size_hint_x=None, width=dp(90), size=12)
-        bb.bind(on_press=lambda *_: setattr(sm_ref, 'current', 'routines'))
-        hdr.add_widget(bb)
-        hdr.add_widget(QLabel(text=f'{r}', size=16, bold=True))
-        gb = QBtn(text='Group Selected', bg=C['purple'], size_hint_x=None, width=dp(140), size=11)
-        gb.bind(on_press=lambda *_: self._group_dialog())
-        hdr.add_widget(gb); self.root_box.add_widget(hdr)
-        hint = QLabel(text='Select 2+ days with the circle buttons then tap "Group Selected"',
-                      size=9, color=C['text3'], halign='center',
-                      size_hint_y=None, height=dp(20))
-        self.root_box.add_widget(hint)
-        sv   = ScrollView()
-        grid = GridLayout(cols=2, spacing=dp(10), padding=[dp(10), dp(8)], size_hint_y=None)
-        grid.bind(minimum_height=grid.setter('height')); sv.add_widget(grid)
-        t         = today_name()
-        groups    = state['day_groups'].get(r, [])
-        grpd_days = {d for _, ds in groups for d in ds}
-        for gname, days in groups:
-            self._make_group_card(grid, gname, days, t in days)
-        for day in DAY_NAMES:
-            if day not in grpd_days:
-                self._make_day_card(grid, day, day == t)
-        self.root_box.add_widget(sv)
-
-    def _make_day_card(self, parent, day, is_today):
-        r    = state['current_routine']
-        acts = state['routine_schedules'].get(r, {}).get(day, [])
-        card = Card(color=C['green_bg'] if is_today else C['card'],
-                    radius=14, pad=dp(12), orientation='vertical',
-                    spacing=dp(6), size_hint_y=None, height=dp(190))
-        tr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(34))
-        tr.add_widget(QLabel(text=day, size=14, bold=True,
-                             color=C['success'] if is_today else C['accent']))
-        if is_today:
-            tr.add_widget(QLabel(text='TODAY', size=9, bold=True, color=C['success'],
-                                 size_hint_x=None, width=dp(46), halign='right'))
-        sel_st  = [day in self.sel_days]
-        sel_btn = QBtn(text='[ ]', bg=C['card3'], size=12, h=dp(30), radius=6,
-                       size_hint_x=None, width=dp(40))
-        def _tog(b, d=day, s=sel_st):
-            s[0] = not s[0]
-            if s[0]: self.sel_days.add(d); b.text='[+]'; b.set_color(C['accent'])
-            else:    self.sel_days.discard(d); b.text='[ ]'; b.set_color(C['card3'])
-        sel_btn.bind(on_press=_tog); tr.add_widget(sel_btn)
-        card.add_widget(tr); card.add_widget(Divider())
-        prev = BoxLayout(orientation='vertical', spacing=dp(2), size_hint_y=1)
-        if not acts:
-            prev.add_widget(QLabel(text='No activities', size=10, color=C['text3']))
-        else:
-            done = sum(1 for a in acts if a.get('completed'))
-            prev.add_widget(QLabel(text=f'{done}/{len(acts)} done', size=10, color=C['text2']))
-            for a in acts[:4]:
-                is_now = is_today and is_current_time(a.get('time',''))
-                sym = '!' if is_now else ('v' if a.get('completed') else 'o')
-                clr = C['warning'] if is_now else (C['success'] if a.get('completed') else C['text3'])
-                prev.add_widget(QLabel(text=f'{sym} {a.get("activity","")[:16]}',
-                                       size=10, color=clr))
-            if len(acts) > 4:
-                prev.add_widget(QLabel(text=f'+{len(acts)-4} more...', size=10, color=C['text3']))
-        card.add_widget(prev)
-        ob = QBtn(text='Open', bg=C['accent'], size=12, h=dp(38), radius=8)
-        ob.bind(on_press=lambda *_, d=day: self._open_day(d))
-        card.add_widget(ob); parent.add_widget(card)
-
-    def _make_group_card(self, parent, gname, days, is_today):
-        r    = state['current_routine']
-        acts = state['routine_schedules'].get(r, {}).get(gname, [])
-        card = Card(color=C['green_bg'] if is_today else get_color_from_hex('#140b2aff'),
-                    radius=14, pad=dp(12), orientation='vertical',
-                    spacing=dp(6), size_hint_y=None, height=dp(190))
-        tr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(34))
-        tr.add_widget(QLabel(text=f'[G] {gname}', size=14, bold=True,
-                             color=C['success'] if is_today else C['purple']))
-        days_str = ' '.join(d[:2] for d in days) + (' *' if is_today else '')
-        tr.add_widget(QLabel(text=days_str, size=10, color=C['text2'], halign='right'))
-        card.add_widget(tr); card.add_widget(Divider())
-        prev = BoxLayout(orientation='vertical', spacing=dp(2), size_hint_y=1)
-        if not acts:
-            prev.add_widget(QLabel(text='No activities', size=10, color=C['text3']))
-        else:
-            done = sum(1 for a in acts if a.get('completed'))
-            prev.add_widget(QLabel(text=f'{done}/{len(acts)} done', size=10, color=C['text2']))
-            for a in acts[:4]:
-                is_now = is_today and is_current_time(a.get('time',''))
-                sym = '!' if is_now else 'o'
-                clr = C['warning'] if is_now else C['text3']
-                prev.add_widget(QLabel(text=f'{sym} {a.get("activity","")[:16]}',
-                                       size=10, color=clr))
-            if len(acts) > 4:
-                prev.add_widget(QLabel(text=f'+{len(acts)-4} more...', size=10, color=C['text3']))
-        card.add_widget(prev)
-        brow = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(38))
-        ob = QBtn(text='Open',    bg=C['accent'], size=12, h=dp(36), radius=8)
-        ub = QBtn(text='Ungroup', bg=C['danger'], size=11, h=dp(36), radius=8)
-        ob.bind(on_press=lambda *_, g=gname: self._open_day(g))
-        ub.bind(on_press=lambda *_, g=gname: self._ungroup(g))
-        brow.add_widget(ob); brow.add_widget(ub); card.add_widget(brow)
-        parent.add_widget(card)
-
-    def _open_day(self, name):
-        s = sm_ref.get_screen('day_editor'); s.current_day = name
-        s.on_enter_refresh(); sm_ref.current = 'day_editor'
-
-    def _ungroup(self, gname):
-        r = state['current_routine']
-        state['day_groups'][r] = [(n,d) for n,d in state['day_groups'].get(r,[]) if n != gname]
-        save_data(["structure"]); self.on_enter_refresh()
-
-    def _group_dialog(self):
-        if len(self.sel_days) < 2: return
-        input_popup('Group Name', f'Name for: {", ".join(sorted(self.sel_days))}',
-                    self._create_group)
-
-    def _create_group(self, name):
-        r = state['current_routine']
-        state['day_groups'].setdefault(r, []).append((name, list(self.sel_days)))
-        save_data(["structure"]); self.on_enter_refresh()
-
-    def on_pre_enter(self): self.on_enter_refresh()
-
-# ═══════════════════════════════════════════════════════════
-# DAY EDITOR
-# ═══════════════════════════════════════════════════════════
-class DayEditorScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='day_editor', **kw)
-        self.current_day = None
-        self.root_box    = BoxLayout(orientation='vertical')
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-
-    def on_enter_refresh(self):
-        self.root_box.clear_widgets()
-        r = state['current_routine']; day = self.current_day
-        if not r or not day: return
-        state['routine_schedules'].setdefault(r, {}).setdefault(day, [])
-        acts = state['routine_schedules'][r][day]
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(10), dp(8)], spacing=dp(8))
-        _apply_bg(hdr, C['card2'])
-        bb = QBtn(text='< Back', bg=C['card3'], size_hint_x=None, width=dp(90), size=12)
-        bb.bind(on_press=lambda *_: [save_data(), setattr(sm_ref, 'current', 'weekly')])
-        hdr.add_widget(bb)
-        t_badge = '  [TODAY]' if day == today_name() else ''
-        hdr.add_widget(QLabel(text=f'Edit: {day}{t_badge}', size=16, bold=True))
-        ab = QBtn(text='+ Add Activity', bg=C['success'], size_hint_x=None, width=dp(140), size=12)
-        ab.bind(on_press=lambda *_: self._add_dialog(acts))
-        hdr.add_widget(ab); self.root_box.add_widget(hdr)
-        ch = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(32),
-                       padding=[dp(12), dp(4)])
-        _apply_bg(ch, C['card3'])
-        ch.add_widget(QLabel(text='OK', size=12, color=C['text2'],
-                             size_hint_x=None, width=dp(40), halign='center'))
-        ch.add_widget(QLabel(text='Time', size=12, bold=True, color=C['text2'],
-                             size_hint_x=None, width=dp(160)))
-        ch.add_widget(QLabel(text='Activity', size=12, bold=True, color=C['text2']))
-        ch.add_widget(Sp(size_hint_x=None, width=dp(50)))
-        self.root_box.add_widget(ch)
-        sv   = ScrollView()
-        rows = GridLayout(cols=1, spacing=dp(4), padding=[dp(8), dp(6)], size_hint_y=None)
-        rows.bind(minimum_height=rows.setter('height')); sv.add_widget(rows)
-        def sk(a):
-            s, _ = parse_time_range(a.get('time',''))
-            return s or datetime.max
-        acts.sort(key=sk)
-        for i, act in enumerate(acts):
-            self._make_row(rows, act, i, acts)
-        if not acts:
-            rows.add_widget(QLabel(text='No activities yet.  Tap "+ Add Activity" to start.',
-                                   size=13, color=C['text2'], halign='center',
-                                   size_hint_y=None, height=dp(60)))
-        self.root_box.add_widget(sv)
-
-    def _make_row(self, parent, activity, idx, acts):
-        is_now = is_current_time(activity.get('time',''))
-        done   = activity.get('completed', False)
-        row    = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(60),
-                           padding=[dp(10), dp(7)], spacing=dp(8))
-        _apply_bg(row, C['green_bg'] if is_now else C['card'], 8)
-        chk = QBtn(text='Done' if done else '[ ]',
-                   bg=C['success'] if done else C['card3'],
-                   size=18, h=dp(44), radius=8, size_hint_x=None, width=dp(44))
-        def _tog(b, a=activity):
-            a['completed'] = not a.get('completed', False)
-            b.text = 'Done' if a['completed'] else '[ ]'
-            b.set_color(C['success'] if a['completed'] else C['card3']); save_data(["structure"])
-        chk.bind(on_press=_tog); row.add_widget(chk)
-        if is_now:
-            nb = Card(color=C['warning2'], radius=6, pad=dp(4),
-                      size_hint_x=None, width=dp(38), orientation='vertical')
-            nb.add_widget(QLabel(text='!', size=16, halign='center'))
-            row.add_widget(nb)
-        ti = TextInput(text=activity.get('time',''), hint_text='08:00-10:00',
-                       multiline=False, background_color=C['card3'],
-                       foreground_color=C['text'], cursor_color=C['accent'],
-                       font_size=sp(12), size_hint_x=None, width=dp(150), padding=[dp(8),dp(8)])
-        def _st(w, focused, a=activity):
-            if not focused: a['time'] = w.text.strip(); save_data(["structure"])
-        ti.bind(focus=_st); row.add_widget(ti)
-        ai = TextInput(text=activity.get('activity',''), hint_text='Activity name...',
-                       multiline=False, background_color=C['card3'],
-                       foreground_color=C['text'], cursor_color=C['accent'],
-                       font_size=sp(12), padding=[dp(8),dp(8)])
-        def _sa(w, focused, a=activity):
-            if not focused:
-                a['activity'] = w.text.strip(); a.pop('_resolved', None); save_data(["structure"])
-        ai.bind(focus=_sa); row.add_widget(ai)
-        db = QBtn(text='X', bg=C['danger'], size=16, h=dp(44), radius=8,
-                  size_hint_x=None, width=dp(46))
-        def _del(b, i=idx, al=acts):
-            if i < len(al): al.pop(i); save_data(); self.on_enter_refresh()
-        db.bind(on_press=_del); row.add_widget(db); parent.add_widget(row)
-
-    def _add_dialog(self, acts):
-        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
-        _apply_bg(body, C['card'])
-        body.add_widget(QLabel(text='Time  (e.g. 08:00-10:00)', size=12, color=C['text2'],
-                               size_hint_y=None, height=dp(22)))
-        tt = TextInput(hint_text='08:00-10:00', multiline=False,
-                       background_color=C['card3'], foreground_color=C['text'],
-                       cursor_color=C['accent'], font_size=sp(14),
-                       size_hint_y=None, height=dp(44), padding=[dp(10),dp(10)])
-        body.add_widget(tt)
-        body.add_widget(QLabel(text='Activity name', size=12, color=C['text2'],
-                               size_hint_y=None, height=dp(22)))
-        at = TextInput(hint_text='e.g. School, Gym, Read...', multiline=False,
-                       background_color=C['card3'], foreground_color=C['text'],
-                       cursor_color=C['accent'], font_size=sp(14),
-                       size_hint_y=None, height=dp(44), padding=[dp(10),dp(10)])
-        body.add_widget(at)
-        if state['activity_sets']:
-            body.add_widget(QLabel(text='Or pick an Activity Set:', size=11, color=C['text2'],
-                                   size_hint_y=None, height=dp(20)))
-            sv = ScrollView(size_hint_y=None, height=dp(70))
-            sg = GridLayout(cols=1, size_hint_y=None, spacing=dp(4))
-            sg.bind(minimum_height=sg.setter('height')); sv.add_widget(sg)
-            for sn in state['activity_sets']:
-                sb = QBtn(text=sn, bg=C['purple2'], size=12, h=dp(34), radius=6)
-                sb.bind(on_press=lambda b, n=sn: setattr(at, 'text', n))
-                sg.add_widget(sb)
-            body.add_widget(sv)
-        p = [None]
-        brow = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(48))
-        cb = QBtn(text='Cancel', bg=C['card3']); ab = QBtn(text='Add', bg=C['success'])
-        def _add(*_):
-            a = at.text.strip()
-            if a:
-                acts.append({'time': tt.text.strip(), 'activity': a, 'completed': False})
-                save_data(["structure"]); p[0].dismiss(); self.on_enter_refresh()
-        cb.bind(on_press=lambda *_: p[0].dismiss()); ab.bind(on_press=_add)
-        brow.add_widget(cb); brow.add_widget(ab); body.add_widget(brow)
-        p[0] = make_popup('Add Activity', body, (0.82, 0.80)); p[0].open()
-
-    def on_pre_enter(self):
-        if self.current_day: self.on_enter_refresh()
-
-# ═══════════════════════════════════════════════════════════
 # POMODORO SCREEN
 # ═══════════════════════════════════════════════════════════
 class PomodoroScreen(Screen):
@@ -3544,7 +2349,7 @@ class PomodoroScreen(Screen):
         tr = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
         self._b25 = QBtn(text='25 / 5',    bg=C['accent'], size=13, radius=10)
         self._b50 = QBtn(text='50 / 10',   bg=C['card3'],  size=13, radius=10)
-        self._bss = QBtn(text='Self Study', bg=C['card3'],  size=13, radius=10)
+        self._bss = QBtn(text='Momentum builder', bg=C['card3'],  size=13, radius=10)
         self._bcu = QBtn(text='Custom',    bg=C['card3'],  size=13, radius=10)
         self._b25.bind(on_press=lambda *_: self._set_type('25/5'))
         self._b50.bind(on_press=lambda *_: self._set_type('50/10'))
@@ -3552,12 +2357,6 @@ class PomodoroScreen(Screen):
         self._bcu.bind(on_press=lambda *_: self._show_custom_timer_dialog())
         tr.add_widget(self._b25); tr.add_widget(self._b50); tr.add_widget(self._bss); tr.add_widget(self._bcu)
         inner.add_widget(tr)
-
-        tr2 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
-        self._bmu = QBtn(text='Make-up Study', bg=C['card3'], size=13, radius=10)
-        self._bmu.bind(on_press=lambda *_: self._set_type('mu'))
-        tr2.add_widget(self._bmu)
-        inner.add_widget(tr2)
 
         # ── Pomodoro section ──────────────────────────────────
         self._pomo_section = BoxLayout(orientation='vertical', spacing=dp(10),
@@ -3567,10 +2366,16 @@ class PomodoroScreen(Screen):
                           size_hint_y=None, height=dp(30))
         tc = Card(color=C['card'], radius=20, pad=dp(20),
                   orientation='vertical', size_hint_y=None, height=dp(170))
+        
         self._tl = QLabel(text='25:00', size=72, bold=True, color=C['text'], halign='center')
+        self._ss_prog_lbl = QLabel(text='', size=18, bold=True, color=C['success'], halign='center', size_hint_y=None, height=dp(20))
+        
         tc.add_widget(self._tl)
+        tc.add_widget(self._ss_prog_lbl)
+        
         self._prl = QLabel(text='Work', size=12, color=C['text2'],
                            halign='center', size_hint_y=None, height=dp(24))
+        
         ctrl = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
         self._sb = QBtn(text='> Start',  bg=C['success'], size=15, radius=12)
         self._pb = QBtn(text='|| Pause', bg=C['warning'], size=15, radius=12)
@@ -3579,94 +2384,121 @@ class PomodoroScreen(Screen):
         self._pb.bind(on_press=self._toggle_pause)
         self._rb.bind(on_press=lambda *_: self._reset())
         ctrl.add_widget(self._sb); ctrl.add_widget(self._pb); ctrl.add_widget(self._rb)
+        
         for w in (self._pl, tc, self._prl, ctrl):
             self._pomo_section.add_widget(w)
+            
         inner.add_widget(self._pomo_section)
-
-        # ── Self Study section ────────────────────────────────
-        self._ss_section = BoxLayout(orientation='vertical', spacing=dp(10),
-                                     size_hint_y=None, height=0, opacity=0)
-        ss_tc = Card(color=C['card'], radius=20, pad=dp(20),
-                     orientation='vertical', size_hint_y=None, height=dp(120))
-        self._ss_time_lbl2   = QLabel(text='00:00', size=56, bold=True, color=C['cyan'],
-                                      halign='center', size_hint_y=None, height=dp(80))
-        self._ss_status_lbl2 = QLabel(text='Ready', size=10, color=C['text2'],
-                                      halign='center', size_hint_y=None, height=dp(22))
-        ss_tc.add_widget(self._ss_time_lbl2); ss_tc.add_widget(self._ss_status_lbl2)
-        ss_ctrl = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
-        self._ss_start_btn = QBtn(text='> Start',  bg=C['success'], size=15, radius=12)
-        self._ss_pause_btn = QBtn(text='|| Pause', bg=C['card3'],   size=15, radius=12)
-        self._ss_stop_btn  = QBtn(text='[] Stop',  bg=C['card3'],   size=15, radius=12)
-        self._ss_start_btn.bind(on_press=lambda *_: self._ss_start())
-        self._ss_pause_btn.bind(on_press=lambda *_: self._ss_pause())
-        self._ss_stop_btn.bind(on_press=lambda *_: self._ss_stop())
-        ss_ctrl.add_widget(self._ss_start_btn); ss_ctrl.add_widget(self._ss_pause_btn); ss_ctrl.add_widget(self._ss_stop_btn)
-        ss_stats = BoxLayout(size_hint_y=None, height=dp(60), spacing=dp(10))
-        c1 = Card(color=C['card'], radius=10, pad=dp(8), orientation='vertical', spacing=dp(2))
-        c1.add_widget(QLabel(text='Today', size=8, color=C['text2'], halign='center', size_hint_y=None, height=dp(16)))
-        self._ss_today_lbl = QLabel(text='--', size=17, bold=True, color=C['success'], halign='center')
-        c1.add_widget(self._ss_today_lbl)
-        c2 = Card(color=C['card'], radius=10, pad=dp(8), orientation='vertical', spacing=dp(2))
-        c2.add_widget(QLabel(text='This Week', size=8, color=C['text2'], halign='center', size_hint_y=None, height=dp(16)))
-        self._ss_week_lbl = QLabel(text='--', size=17, bold=True, color=C['cyan'], halign='center')
-        c2.add_widget(self._ss_week_lbl)
-        ss_stats.add_widget(c1); ss_stats.add_widget(c2)
-        for w in (ss_tc, ss_ctrl, ss_stats):
-            self._ss_section.add_widget(w)
-        inner.add_widget(self._ss_section)
-        # ── Make-up Study section ─────────────────────────────
-        self._mu_section = BoxLayout(orientation='vertical', spacing=dp(10),
-                                     size_hint_y=None, height=0, opacity=0)
-        inner.add_widget(self._mu_section)
-        bg_schedule('ss_display_tick', self._ss_tick, 1)
-        bg_schedule('mu_display_tick', self._mu_display_tick, 1)
-
         self.root_box.add_widget(sv)
         self._sync()
 
-    def _dur(self):
-        if pomo_state['timer_type'] == '50/10': return (50*60, 10*60, 20*60)
-        if pomo_state['timer_type'] == 'custom':
-            return (pomo_state.get('custom_work_secs', 25*60),
-                    pomo_state.get('custom_break_secs', 5*60), 0)
-        if pomo_state['timer_type'] == 'ss':    return (0, 0, 0)
-        return (25*60, 5*60, 15*60)
-
     def _set_type(self, t):
-        if pomo_state['running'] and t != 'mu':
-            return
-        if makeup_state.get('running') and not makeup_state.get('paused') and t != 'mu':
+        if pomo_state['running']:
             return
         pomo_state['timer_type'] = t
         self._b25.set_color(C['accent']  if t == '25/5'  else C['card3'])
         self._b50.set_color(C['accent']  if t == '50/10' else C['card3'])
         self._bss.set_color(C['cyan']    if t == 'ss'    else C['card3'])
         self._bcu.set_color(C['purple']  if t == 'custom' else C['card3'])
-        self._bmu.set_color(C['purple']  if t == 'mu'    else C['card3'])
-
-        ss_v   = (t == 'ss')
-        mu_v   = (t == 'mu')
-        pomo_v = not ss_v and not mu_v
-
-        self._pomo_section.opacity = 1 if pomo_v else 0
-        self._pomo_section.height  = dp(310) if pomo_v else 0
-        for b in (self._sb, self._pb, self._rb):
-            b.disabled = not pomo_v
-            b.size_hint_y = None; b.height = dp(56) if pomo_v else 0
-
-        self._ss_section.opacity = 1 if ss_v else 0
-        self._ss_section.height  = dp(260) if ss_v else 0
-        for b in (self._ss_start_btn, self._ss_pause_btn, self._ss_stop_btn):
-            b.disabled = not ss_v
-            b.size_hint_y = None; b.height = dp(56) if ss_v else 0
-
-        self._mu_section.opacity = 1 if mu_v else 0
-        self._mu_section.height  = dp(420) if mu_v else 0
-
-        if mu_v:
-            self._refresh_mu_section()
-            return  # skip _reset()
         self._reset()
+
+    def _dur(self):
+        if pomo_state['timer_type'] == '50/10': return (50*60, 10*60, 20*60)
+        if pomo_state['timer_type'] == 'custom':
+            return (pomo_state.get('custom_work_secs', 25*60),
+                    pomo_state.get('custom_break_secs', 5*60), 0)
+        if pomo_state['timer_type'] == 'ss':
+            return (5*60, 0, 0)
+        return (25*60, 5*60, 15*60)
+
+    def _reset(self):
+        if self._event: self._event.cancel(); self._event = None
+        if (pomo_state['running'] or pomo_state['paused']) and pomo_state['is_work']:
+            elapsed = pomo_state['total'] - pomo_state['remaining']
+            already = pomo_state.get('_work_saved_secs', 0)
+            to_save = elapsed - already
+            if to_save > 0:
+                _add_study_time(to_save)
+                
+        pomo_state.update(running=False, paused=False, is_work=True,
+                        alert=False, alert_phase='', _work_saved_secs=0, ss_accumulated=0)
+        w, _, _ = self._dur()
+        pomo_state['remaining'] = w
+        pomo_state['total']     = w
+        pomo_state['_wall_time'] = time.time()
+        self._sync()
+        self._sb.text = '> Start';  self._sb.set_color(C['success'])
+        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
+        self._pl.text  = 'Work Session'; self._pl.color = C['accent']
+        self._prl.text = 'Work'
+
+    def _session_done(self):
+        if pomo_state['timer_type'] == 'ss':
+            # SS Mode: Seamless loop, log time, update the +X label, keep running
+            already = pomo_state.get('_work_saved_secs', 0)
+            to_save = pomo_state['total'] - already
+            if to_save > 0:
+                _add_study_time(to_save)
+                
+            pomo_state['_work_saved_secs'] = 0
+            pomo_state['ss_accumulated'] = pomo_state.get('ss_accumulated', 0) + 5
+            pomo_state['remaining'] = pomo_state['total']
+            pomo_state['_wall_time'] = time.time()
+            self._sync()
+            return
+            
+        if self._event: self._event.cancel(); self._event = None
+        pomo_state.update(running=False, paused=False)
+
+        w, b, _ = self._dur()
+
+        if pomo_state['is_work']:
+            already = pomo_state.get('_work_saved_secs', 0)
+            to_save = pomo_state['total'] - already
+            if to_save > 0:
+                _add_study_time(to_save)
+            pomo_state['_work_saved_secs'] = 0
+            if b > 0:
+                pomo_state.update(is_work=False, remaining=b, total=b, alert=True, alert_phase='Work Complete!')
+                self._pl.text  = 'Break Time'; self._pl.color = C['success']
+                self._prl.text = 'Break'
+            else:
+                pomo_state.update(is_work=True, remaining=0, total=w, alert=True, alert_phase='Work Complete!')
+                self._pl.text  = 'Work Complete'; self._pl.color = C['success']
+                self._prl.text = 'Done'
+        else:
+            pomo_state.update(is_work=True, remaining=w, total=w, alert=True, alert_phase='Break Over!')
+            self._pl.text  = 'Work Session'; self._pl.color = C['accent']
+            self._prl.text = 'Work'
+
+        self._sync()
+        self._sb.text = '> Start';  self._sb.set_color(C['success'])
+        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
+
+        global sm_ref
+        if sm_ref:
+            ss = sm_ref.get_screen('screensaver')
+            if sm_ref.current != 'screensaver':
+                ss._prev_screen = sm_ref.current
+            sm_ref.current = 'screensaver'
+
+    def _sync(self):
+        m, s = divmod(int(max(0, pomo_state['remaining'])), 60)
+        self._tl.text = f'{m:02d}:{s:02d}'
+        self._tl.color = (C['success'] if not pomo_state['is_work'] else
+                          C['danger']  if pomo_state['remaining'] < 60 else
+                          C['warning'] if pomo_state['remaining'] < 300 else C['text'])
+                          
+        if hasattr(self, '_ss_prog_lbl'):
+            acc = pomo_state.get('ss_accumulated', 0)
+            if pomo_state['timer_type'] == 'ss' and acc > 0:
+                self._ss_prog_lbl.text = f'+{acc}'
+            else:
+                self._ss_prog_lbl.text = ''
+                
+    def on_enter_refresh(self):
+        # Cleared out old _ss_sync call
+        pass
 
     def _show_custom_timer_dialog(self):
         body = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(22))
@@ -3714,33 +2546,6 @@ class PomodoroScreen(Screen):
         body.add_widget(row)
         p[0] = make_popup('Custom Timer', body, (0.78, 0.42)); p[0].open()
 
-    def _reset(self):
-        if pomo_state.get('timer_type') == 'mu':
-            return
-        if self._event: self._event.cancel(); self._event = None
-        if (pomo_state['running'] or pomo_state['paused']) and pomo_state['is_work']:
-            elapsed = pomo_state['total'] - pomo_state['remaining']
-            already = pomo_state.get('_work_saved_secs', 0)
-            to_save = elapsed - already
-            if to_save > 0:
-                _add_study_time(to_save)
-        pomo_state.update(running=False, paused=False, is_work=True,
-                        alert=False, alert_phase='', _work_saved_secs=0)
-        # 'ss' mode: pomo section is hidden; never let remaining=0 (avoids instant _session_done)
-        if pomo_state['timer_type'] == 'ss':
-            pomo_state['remaining'] = 25 * 60
-            pomo_state['total']     = 25 * 60
-        else:
-            w, _, _ = self._dur()
-            pomo_state['remaining'] = w
-            pomo_state['total']     = w
-        pomo_state['_wall_time'] = time.time()
-        self._sync()
-        self._sb.text = '> Start';  self._sb.set_color(C['success'])
-        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
-        self._pl.text  = 'Work Session'; self._pl.color = C['accent']
-        self._prl.text = 'Work'
-
     def _start(self, *_):
         if pomo_state['running'] and not pomo_state['paused']: return
         pomo_state['running'] = True
@@ -3773,339 +2578,7 @@ class PomodoroScreen(Screen):
         self._sync()
         if pomo_state['remaining'] <= 0:
             self._session_done()
-
-    def _session_done(self):
-        """Called when a pomo phase timer reaches zero. No crash, no audio, no sessions."""
-        if self._event: self._event.cancel(); self._event = None
-        pomo_state.update(running=False, paused=False)
-
-        w, b, _ = self._dur()
-
-        if pomo_state['is_work']:
-            # Work phase done → save any remaining unsaved time, then switch to break only when configured.
-            already = pomo_state.get('_work_saved_secs', 0)
-            to_save = pomo_state['total'] - already
-            if to_save > 0:
-                _add_study_time(to_save)
-            pomo_state['_work_saved_secs'] = 0
-            if b > 0:
-                pomo_state.update(is_work=False, remaining=b, total=b,
-                                  alert=True, alert_phase='Work Complete!')
-                self._pl.text  = 'Break Time'; self._pl.color = C['success']
-                self._prl.text = 'Break'
-            else:
-                pomo_state.update(is_work=True, remaining=0, total=w,
-                                  alert=True, alert_phase='Work Complete!')
-                self._pl.text  = 'Work Complete'; self._pl.color = C['success']
-                self._prl.text = 'Done'
-        else:
-            # Break phase done → switch back to work
-            pomo_state.update(is_work=True, remaining=w, total=w,
-                              alert=True, alert_phase='Break Over!')
-            self._pl.text  = 'Work Session'; self._pl.color = C['accent']
-            self._prl.text = 'Work'
-
-        self._sync()
-        self._sb.text = '> Start';  self._sb.set_color(C['success'])
-        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
-
-        # Navigate to screensaver which will show the flashing red alert
-        global sm_ref
-        if sm_ref:
-            ss = sm_ref.get_screen('screensaver')
-            if sm_ref.current != 'screensaver':
-                ss._prev_screen = sm_ref.current
-            else:
-                # Already on screensaver — _prev_screen stays as-is
-                pass
-            sm_ref.current = 'screensaver'
-
-    def _sync(self):
-        m, s = divmod(int(pomo_state['remaining']), 60)
-        self._tl.text = f'{m:02d}:{s:02d}'
-        self._tl.color = (C['success'] if not pomo_state['is_work'] else
-                          C['danger']  if pomo_state['remaining'] < 60 else
-                          C['warning'] if pomo_state['remaining'] < 300 else C['text'])
-
-    def on_pre_leave(self):
-        """Save elapsed work time when navigating away from Pomodoro mid-session."""
-        if pomo_state.get('timer_type') == 'mu':
-            return
-        if pomo_state['running'] and pomo_state['is_work'] and not pomo_state['paused']:
-            elapsed = pomo_state['total'] - pomo_state['remaining']
-            already = pomo_state.get('_work_saved_secs', 0)
-            to_save = elapsed - already
-            if to_save > 0:
-                _add_study_time(to_save)
-                pomo_state['_work_saved_secs'] = elapsed
-
-    def on_enter_refresh(self):
-        if hasattr(self, '_ss_time_lbl2'):
-            self._ss_sync()
-        if (pomo_state.get('timer_type') == 'mu' or makeup_state.get('active')) \
-                and hasattr(self, '_mu_section') and self._mu_section.opacity > 0:
-            self._refresh_mu_section()
-
-    def _ss_tick(self, dt):
-        if not study_state['running'] or study_state['paused']:
-            return
-        cur = study_state['elapsed'] + int(time.time() - study_state['_wall'])
-        h, rem = divmod(cur, 3600); m, s = divmod(rem, 60)
-        if hasattr(self, '_ss_time_lbl2'):
-            self._ss_time_lbl2.text = f'{h:02d}:{m:02d}:{s:02d}' if h else f'{m:02d}:{s:02d}'
-
-    def _ss_start(self):
-        if study_state['running']: return
-        study_state.update(running=True, paused=False, _wall=time.time())
-        self._ss_sync()
-
-    def _ss_pause(self):
-        if not study_state['running']: return
-        study_pause_toggle(); self._ss_sync()
-
-    def _ss_stop(self):
-        if not study_state['running']: return
-        elapsed = study_stop_and_save(); self._ss_sync()
-        if elapsed > 0:
-            m, s = divmod(elapsed, 60); h, m = divmod(m, 60)
-            info_popup('Session Saved', f'Studied for {f"{h}h {m}m" if h else f"{m}m {s}s"}')
-
-    def _ss_sync(self):
-        if not hasattr(self, '_ss_time_lbl2'): return
-        r, p = study_state['running'], study_state['paused']
-        if not r:
-            self._ss_time_lbl2.text = '00:00'; self._ss_time_lbl2.color = C['cyan']
-            self._ss_status_lbl2.text = 'Ready'
-            self._ss_start_btn.set_color(C['success']); self._ss_start_btn.text = '> Start'
-            self._ss_pause_btn.set_color(C['card3']); self._ss_stop_btn.set_color(C['card3'])
-        elif p:
-            self._ss_time_lbl2.color = C['warning']; self._ss_status_lbl2.text = 'Paused'
-            self._ss_pause_btn.set_color(C['success']); self._ss_pause_btn.text = '> Resume'
-            self._ss_start_btn.set_color(C['card3']); self._ss_stop_btn.set_color(C['danger'])
-        else:
-            self._ss_time_lbl2.color = C['cyan']; self._ss_status_lbl2.text = 'Studying...'
-            self._ss_pause_btn.set_color(C['warning']); self._ss_pause_btn.text = '|| Pause'
-            self._ss_start_btn.set_color(C['card3']); self._ss_stop_btn.set_color(C['danger'])
-        tm = state.get('today_study_time', 0); th, tmm = divmod(int(tm), 60)
-        self._ss_today_lbl.text = f'{th}h {tmm}m' if th else f'{tmm}m'
-        wh = state.get('total_time_studied_this_week', 0) / 60
-        self._ss_week_lbl.text = f'{wh:.1f}/{state.get("weekly_goal_hours", 40)}h'
-
-    # ── Make-up Study UI ──────────────────────────────────────────────────────
-    def _refresh_mu_section(self):
-        self._mu_section.clear_widgets()
-        if not makeup_state.get('active') or makeup_state.get('block') is None:
-            self._build_mu_block_list()
-        else:
-            self._build_mu_timer_view()
-
-    def _build_mu_block_list(self):
-        sect = self._mu_section
-        sect.add_widget(QLabel(text='Make-up Study  —  Select a Block',
-                               size=14, bold=True, color=C['cyan'],
-                               halign='center', size_hint_y=None, height=dp(30)))
-        recs = get_today_completions()
-        if not recs:
-            sect.add_widget(QLabel(
-                text='No study blocks configured for today.\n'
-                     'Add them via study_activities in your data.',
-                size=11, color=C['text3'], halign='center',
-                size_hint_y=None, height=dp(50)))
-            sect.height = dp(110)
-            return
-        sv = ScrollView(size_hint_y=None, height=dp(300))
-        sg = GridLayout(cols=1, spacing=dp(8), padding=[dp(4), dp(4)], size_hint_y=None)
-        sg.bind(minimum_height=sg.setter('height'))
-        sv.add_widget(sg)
-        for rec in sorted(recs, key=_block_sort_key):
-            dur_h, dur_m = divmod(rec['duration_mins'], 60)
-            dur_str = f'{dur_h}h {dur_m}m' if dur_h else f'{dur_m}m'
-            done    = rec.get('completed', False)
-            fill    = rec.get('filled_mins', 0)
-            card = Card(color=get_color_from_hex('#052e1cff') if done else C['card2'],
-                        radius=10, pad=dp(10), orientation='horizontal',
-                        spacing=dp(8), size_hint_y=None, height=dp(82))
-            strip = Widget(size_hint_x=None, width=dp(5))
-            _rs(strip, C['success'] if done else C['cyan'])
-            card.add_widget(strip)
-            info = BoxLayout(orientation='vertical', spacing=dp(4))
-            info.add_widget(QLabel(
-                text=rec['time'], size=14, bold=True,
-                color=C['success'] if done else C['text'],
-                size_hint_y=None, height=dp(22)))
-            if done:
-                status = f'Completed  ({rec.get("method","") or ""})'
-                s_color = C['text3']
-            elif fill > 0:
-                pct = int(fill / rec['duration_mins'] * 100)
-                status = f'{fill}/{rec["duration_mins"]} min filled  ({pct}%)'
-                s_color = C['cyan']
-            else:
-                status = f'{dur_str}  ·  {rec["routine"]}'
-                s_color = C['text2']
-            info.add_widget(QLabel(text=status, size=10, color=s_color,
-                                   size_hint_y=None, height=dp(16)))
-            if not done and fill > 0:
-                pb = QBar(value=fill / rec['duration_mins'], color=C['cyan'])
-                info.add_widget(pb)
-            card.add_widget(info)
-            if not done:
-                sb = QBtn(text='Study', bg=C['cyan'], size=12,
-                          h=dp(60), radius=8, size_hint_x=None, width=dp(80))
-                sb.bind(on_press=lambda b, r=rec: self._on_mu_block_select(r))
-                card.add_widget(sb)
-            else:
-                badge = Card(color=C['success2'], radius=8, pad=dp(6),
-                             size_hint_x=None, width=dp(68), orientation='vertical')
-                badge.add_widget(QLabel(text='Done', size=10, bold=True,
-                                        color=C['text'], halign='center'))
-                card.add_widget(badge)
-            sg.add_widget(card)
-        sect.add_widget(sv)
-        sect.height = dp(350)
-
-    def _build_mu_timer_view(self):
-        sect  = self._mu_section
-        block = makeup_state['block']
-        if not block:
-            return
-        dur_h, dur_m = divmod(block['duration_mins'], 60)
-        dur_str = f'{dur_h}h {dur_m}m' if dur_h else f'{dur_m}m'
-        # Header
-        hdr = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
-        back_btn = QBtn(text='< Blocks', bg=C['card3'], size=12,
-                        h=dp(38), radius=8, size_hint_x=None, width=dp(92))
-        back_btn.bind(on_press=lambda *_: self._mu_back_to_list())
-        blk_lbl = QLabel(text=f'{block["time"]}  ·  {dur_str}  ·  {block["routine"]}',
-                         size=12, bold=True, color=C['cyan'], valign='middle')
-        hdr.add_widget(back_btn); hdr.add_widget(blk_lbl)
-        sect.add_widget(hdr)
-        # Timer card
-        tc = Card(color=C['card'], radius=16, pad=dp(14),
-                  orientation='vertical', spacing=dp(8),
-                  size_hint_y=None, height=dp(140))
-        rem = makeup_state['remaining_secs']
-        h2, r2 = divmod(rem, 3600); m2, s2 = divmod(r2, 60)
-        t_txt = f'{h2:02d}:{m2:02d}:{s2:02d}' if h2 else f'{m2:02d}:{s2:02d}'
-        self._mu_time_display = QLabel(
-            text=t_txt, size=52, bold=True, color=C['cyan'],
-            halign='center', size_hint_y=None, height=dp(70))
-        total = makeup_state['total_secs']
-        prg   = (total - rem) / total if total > 0 else 0.0
-        self._mu_prog_bar = QBar(value=prg, color=C['cyan'])
-        self._mu_status_display = QLabel(
-            text='Tap Start to begin', size=10, color=C['text3'],
-            halign='center', size_hint_y=None, height=dp(18))
-        tc.add_widget(self._mu_time_display)
-        tc.add_widget(self._mu_prog_bar)
-        tc.add_widget(self._mu_status_display)
-        sect.add_widget(tc)
-        # Controls
-        ctrl = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(10))
-        run_v, pau_v = makeup_state['running'], makeup_state['paused']
-        s_lbl = ('||  Pause' if (run_v and not pau_v) else
-                 ('>  Resume' if (run_v and pau_v) else '>  Start'))
-        s_col = C['warning'] if (run_v and not pau_v) else C['success']
-        self._mu_start_disp_btn = QBtn(text=s_lbl, bg=s_col, size=14, radius=12)
-        stop_btn = QBtn(text='Stop', bg=C['danger'], size=14, radius=12)
-        def _toggle_mu(*_):
-            if makeup_state['running']:
-                makeup_pause_toggle()
-            else:
-                makeup_start()
-            self._mu_sync_display()
-        self._mu_start_disp_btn.bind(on_press=_toggle_mu)
-        stop_btn.bind(on_press=lambda *_: self._mu_back_to_list())
-        ctrl.add_widget(self._mu_start_disp_btn); ctrl.add_widget(stop_btn)
-        sect.add_widget(ctrl)
-        # Fullscreen button
-        fs_btn = QBtn(text='Go to Fullscreen Timer', bg=C['card2'],
-                      size=12, h=dp(42), radius=8)
-        fs_btn.bind(on_press=lambda *_: self._mu_go_screensaver())
-        sect.add_widget(fs_btn)
-        sect.add_widget(QLabel(
-            text='Timer keeps running in screensaver',
-            size=9, color=C['text3'], halign='center',
-            size_hint_y=None, height=dp(16)))
-        sect.height = dp(370)
-        self._mu_sync_display()
-
-    def _mu_sync_display(self):
-        if not hasattr(self, '_mu_time_display'):
-            return
-        rem = makeup_state['remaining_secs']
-        h2, r2 = divmod(rem, 3600); m2, s2 = divmod(r2, 60)
-        self._mu_time_display.text = (f'{h2:02d}:{m2:02d}:{s2:02d}' if h2
-                                      else f'{m2:02d}:{s2:02d}')
-        total = makeup_state['total_secs']
-        if hasattr(self, '_mu_prog_bar'):
-            self._mu_prog_bar.set_value((total - rem) / total if total > 0 else 0.0)
-        run_v, pau_v = makeup_state['running'], makeup_state['paused']
-        if hasattr(self, '_mu_status_display'):
-            if makeup_state.get('completed'):
-                self._mu_status_display.text  = 'Block Complete!'
-                self._mu_status_display.color = C['success']
-            elif not run_v:
-                self._mu_status_display.text  = 'Tap Start to begin'
-                self._mu_status_display.color = C['text3']
-            elif pau_v:
-                self._mu_status_display.text  = 'Paused'
-                self._mu_status_display.color = C['warning']
-            else:
-                self._mu_status_display.text  = 'Studying...'
-                self._mu_status_display.color = C['success']
-        if hasattr(self, '_mu_start_disp_btn'):
-            if run_v and not pau_v:
-                self._mu_start_disp_btn.text = '||  Pause'
-                self._mu_start_disp_btn.set_color(C['warning'])
-            elif run_v and pau_v:
-                self._mu_start_disp_btn.text = '>  Resume'
-                self._mu_start_disp_btn.set_color(C['success'])
-            else:
-                self._mu_start_disp_btn.text = '>  Start'
-                self._mu_start_disp_btn.set_color(C['success'])
-
-    def _mu_display_tick(self, dt):
-        if not makeup_state.get('active') or not makeup_state.get('running') \
-                or makeup_state.get('paused'):
-            return
-        self._mu_sync_display()
-
-    def _on_mu_block_select(self, rec):
-        filled = rec.get('filled_mins', 0)
-        remaining_needed = max(1, rec['duration_mins'] - filled)
-        total_secs = remaining_needed * 60
-        makeup_state.update(active=True, block=rec, total_secs=total_secs,
-                            remaining_secs=total_secs, running=False, paused=True,
-                            completed=False, _saved_secs=0)
-        self._refresh_mu_section()
-
-    def _mu_back_to_list(self):
-        if makeup_state.get('running') and not makeup_state.get('paused'):
-            choice_popup('Stop Timer?',
-                         'Save partial study time and return to block list?',
-                         'Stop & Save', 'Cancel',
-                         on_yes=self._mu_do_back, danger=False)
-        else:
-            self._mu_do_back()
-
-    def _mu_do_back(self):
-        if _mu_clock_ev[0]:
-            try: _mu_clock_ev[0].cancel()
-            except: pass
-            _mu_clock_ev[0] = None
-        _mu_save_partial()
-        makeup_state.update(active=False, block=None, running=False, paused=True,
-                            remaining_secs=0, total_secs=0, _saved_secs=0, completed=False)
-        self._refresh_mu_section()
-
-    def _mu_go_screensaver(self):
-        global sm_ref
-        if sm_ref:
-            ss = sm_ref.get_screen('screensaver')
-            ss._prev_screen = 'pomodoro'
-            sm_ref.current  = 'screensaver'    
-
+    
 # ═══════════════════════════════════════════════════════════
 # EXAMS SCREEN
 # ═══════════════════════════════════════════════════════════
@@ -4239,218 +2712,6 @@ class ExamsScreen(Screen):
         _refresh()
         parent.add_widget(card)
 
-
-    def on_pre_enter(self): self.on_enter_refresh()
-
-# ═══════════════════════════════════════════════════════════
-# ACTIVITY SETS SCREEN
-# ═══════════════════════════════════════════════════════════
-class ActivitySetsScreen(Screen):
-    def __init__(self, **kw):
-        super().__init__(name='activity_sets', **kw)
-        self.view     = 'sets'
-        self.root_box = BoxLayout(orientation='vertical')
-        _apply_bg(self.root_box, C['bg'])
-        self.add_widget(self.root_box)
-
-    def on_enter_refresh(self):
-        self.root_box.clear_widgets()
-        hdr = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(58),
-                        padding=[dp(10), dp(8)], spacing=dp(8))
-        _apply_bg(hdr, C['card2'])
-        tb1 = QBtn(text='Sets',       bg=C['accent'] if self.view=='sets'      else C['card3'],
-                   size=12, h=dp(40), radius=8, size_hint_x=None, width=dp(100))
-        tb2 = QBtn(text='Super Sets', bg=C['purple'] if self.view=='supersets' else C['card3'],
-                   size=12, h=dp(40), radius=8, size_hint_x=None, width=dp(120))
-        tb1.bind(on_press=lambda *_: self._sw('sets'))
-        tb2.bind(on_press=lambda *_: self._sw('supersets'))
-        hdr.add_widget(tb1); hdr.add_widget(tb2); hdr.add_widget(Sp())
-        ab = QBtn(text='+ Add', bg=C['accent'] if self.view=='sets' else C['purple'],
-                  size_hint_x=None, width=dp(80), size=12)
-        ab.bind(on_press=lambda *_: self._add_set() if self.view=='sets' else self._add_super())
-        hdr.add_widget(ab); self.root_box.add_widget(hdr)
-        sv   = ScrollView()
-        grid = GridLayout(cols=1, spacing=dp(8), padding=[dp(10), dp(10)], size_hint_y=None)
-        grid.bind(minimum_height=grid.setter('height')); sv.add_widget(grid)
-        (self._build_sets if self.view == 'sets' else self._build_supers)(grid)
-        self.root_box.add_widget(sv)
-
-    def _sw(self, v): self.view = v; self.on_enter_refresh()
-
-    def _build_sets(self, p):
-        if not state['activity_sets']:
-            e = Card(color=C['card'], size_hint_y=None, height=dp(100), orientation='vertical')
-            e.add_widget(QLabel(text='No activity sets yet.', size=14,
-                                color=C['text2'], halign='center'))
-            p.add_widget(e); return
-        for sn, sd in state['activity_sets'].items():
-            acts = sd.get('activities',[]); used = len(state['set_used_activities'].get(sn,[]))
-            card = Card(color=C['card'], radius=14, pad=dp(14),
-                        orientation='horizontal', spacing=dp(10),
-                        size_hint_y=None, height=dp(100))
-            info = BoxLayout(orientation='vertical', spacing=dp(4))
-            info.add_widget(QLabel(text=sn, size=15, bold=True, color=C['accent']))
-            info.add_widget(QLabel(
-                text=f'{len(acts)} activities  -  {used}/{len(acts)} used',
-                size=11, color=C['text2']))
-            info.add_widget(QLabel(
-                text=', '.join(acts[:3]) + ('...' if len(acts)>3 else ''),
-                size=10, color=C['text3']))
-            card.add_widget(info)
-            btns = BoxLayout(orientation='horizontal', spacing=dp(6),
-                             size_hint_x=None, width=dp(220))
-            eb = QBtn(text='Edit',   bg=C['accent'], size=11, radius=8)
-            rb = QBtn(text='Reset',  bg=C['warning'], size=11, radius=8)
-            db = QBtn(text='Delete', bg=C['danger'],  size=11, radius=8)
-            eb.bind(on_press=lambda *_, n=sn: self._add_set(n))
-            rb.bind(on_press=lambda *_, n=sn: self._reset_set(n))
-            db.bind(on_press=lambda *_, n=sn: confirm_popup(
-                'Delete Set', f'Delete "{n}"?', lambda: self._del_set(n)))
-            btns.add_widget(eb); btns.add_widget(rb); btns.add_widget(db)
-            card.add_widget(btns); p.add_widget(card)
-
-    def _build_supers(self, p):
-        if not state['super_sets']:
-            e = Card(color=C['card'], size_hint_y=None, height=dp(100), orientation='vertical')
-            e.add_widget(QLabel(text='No super sets yet.', size=14,
-                                color=C['text2'], halign='center'))
-            p.add_widget(e); return
-        for sn, sd in state['super_sets'].items():
-            sel = sd.get('selected_sets',[])
-            card = Card(color=get_color_from_hex('#130a22ff'), radius=14, pad=dp(14),
-                        orientation='horizontal', spacing=dp(10),
-                        size_hint_y=None, height=dp(100))
-            info = BoxLayout(orientation='vertical', spacing=dp(4))
-            info.add_widget(QLabel(text=f'[SS]  {sn}', size=15, bold=True, color=C['purple']))
-            info.add_widget(QLabel(text=f'{len(sel)} sets included', size=11, color=C['text2']))
-            info.add_widget(QLabel(
-                text=', '.join(sel[:3]) + ('...' if len(sel)>3 else ''),
-                size=10, color=C['text3']))
-            card.add_widget(info)
-            btns = BoxLayout(orientation='horizontal', spacing=dp(6),
-                             size_hint_x=None, width=dp(150))
-            eb = QBtn(text='Edit',   bg=C['purple'], size=11, radius=8)
-            db = QBtn(text='Delete', bg=C['danger'],  size=11, radius=8)
-            eb.bind(on_press=lambda *_, n=sn: self._add_super(n))
-            db.bind(on_press=lambda *_, n=sn: confirm_popup(
-                'Delete', f'Delete "{n}"?', lambda: self._del_super(n)))
-            btns.add_widget(eb); btns.add_widget(db); card.add_widget(btns)
-            p.add_widget(card)
-
-    def _add_set(self, sn=None):
-        is_e = sn is not None
-        al   = list(state['activity_sets'].get(sn,{}).get('activities',[]))
-        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
-        _apply_bg(body, C['card'])
-        if not is_e:
-            body.add_widget(QLabel(text='Set Name', size=12, color=C['text2'],
-                                   size_hint_y=None, height=dp(22)))
-            nt = TextInput(hint_text='e.g. Flash Cards...', multiline=False,
-                           background_color=C['card3'], foreground_color=C['text'],
-                           cursor_color=C['accent'], font_size=sp(14),
-                           size_hint_y=None, height=dp(44), padding=[dp(10),dp(10)])
-            body.add_widget(nt)
-        body.add_widget(QLabel(text='Activities (min. 2)', size=12, color=C['text2'],
-                               size_hint_y=None, height=dp(22)))
-        sv = ScrollView(size_hint_y=None, height=dp(110))
-        ag = GridLayout(cols=1, size_hint_y=None, spacing=dp(4))
-        ag.bind(minimum_height=ag.setter('height')); sv.add_widget(ag)
-        def _ref():
-            ag.clear_widgets()
-            for a in al:
-                row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
-                row.add_widget(QLabel(text=a, size=12, color=C['text']))
-                rb = QBtn(text='X', bg=C['danger'], size=13, h=dp(32), radius=6,
-                          size_hint_x=None, width=dp(40))
-                rb.bind(on_press=lambda b, av=a: [al.remove(av), _ref()])
-                row.add_widget(rb); ag.add_widget(row)
-        _ref(); body.add_widget(sv)
-        ar = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        at = TextInput(hint_text='Add activity...', multiline=False,
-                       background_color=C['card3'], foreground_color=C['text'],
-                       cursor_color=C['accent'], font_size=sp(13), padding=[dp(10),dp(10)])
-        def _add(*_):
-            v = at.text.strip()
-            if v and v not in al: al.append(v); at.text = ''; _ref()
-        aa = QBtn(text='Add', bg=C['success'], size=13, h=dp(40), radius=8,
-                  size_hint_x=None, width=dp(70))
-        aa.bind(on_press=_add); at.bind(on_text_validate=_add)
-        ar.add_widget(at); ar.add_widget(aa); body.add_widget(ar)
-        p = [None]; brow = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
-        cb = QBtn(text='Cancel', bg=C['card3']); sb = QBtn(text='Save', bg=C['success'])
-        def _save(*_):
-            if len(al) < 2: return
-            if is_e:
-                state['activity_sets'][sn]['activities'] = al[:]
-            else:
-                n = nt.text.strip()
-                if not n or n in state['activity_sets']: return
-                state['activity_sets'][n] = {'activities': al[:]}
-                state['set_used_activities'][n] = []
-            save_data(["structure"]); p[0].dismiss(); self.on_enter_refresh()
-        cb.bind(on_press=lambda *_: p[0].dismiss()); sb.bind(on_press=_save)
-        brow.add_widget(cb); brow.add_widget(sb); body.add_widget(brow)
-        p[0] = make_popup(f'Edit Set: {sn}' if is_e else 'Create Activity Set',
-                          body, (0.85, 0.88)); p[0].open()
-
-    def _reset_set(self, n):
-        state['set_used_activities'][n] = []; save_data(["structure"]); self.on_enter_refresh()
-
-    def _del_set(self, n):
-        state['activity_sets'].pop(n,None); state['set_used_activities'].pop(n,None)
-        for ss in state['super_sets'].values():
-            ss['selected_sets'] = [s for s in ss.get('selected_sets',[]) if s != n]
-        save_data(["structure"]); self.on_enter_refresh()
-
-    def _add_super(self, ssn=None):
-        is_e = ssn is not None
-        sel  = set(state['super_sets'].get(ssn,{}).get('selected_sets',[]))
-        if not state['activity_sets']: return
-        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
-        _apply_bg(body, C['card'])
-        if not is_e:
-            body.add_widget(QLabel(text='Super Set Name', size=12, color=C['text2'],
-                                   size_hint_y=None, height=dp(22)))
-            nt = TextInput(hint_text='e.g. Full Body Workout...', multiline=False,
-                           background_color=C['card3'], foreground_color=C['text'],
-                           cursor_color=C['accent'], font_size=sp(14),
-                           size_hint_y=None, height=dp(44), padding=[dp(10),dp(10)])
-            body.add_widget(nt)
-        body.add_widget(QLabel(text='Select Activity Sets (min. 2)', size=12,
-                               color=C['text2'], size_hint_y=None, height=dp(22)))
-        sv = ScrollView(size_hint_y=None, height=dp(160))
-        sg = GridLayout(cols=1, size_hint_y=None, spacing=dp(4))
-        sg.bind(minimum_height=sg.setter('height')); sv.add_widget(sg)
-        p = [None]
-        def _ref():
-            sg.clear_widgets()
-            for sn in state['activity_sets']:
-                is_s = sn in sel
-                b = QBtn(text=f'{"[v]" if is_s else "[ ]"}  {sn}',
-                         bg=C['success'] if is_s else C['card3'], size=13, h=dp(40), radius=8)
-                def _tog(btn, n=sn):
-                    sel.discard(n) if n in sel else sel.add(n); _ref()
-                b.bind(on_press=_tog); sg.add_widget(b)
-        _ref(); body.add_widget(sv)
-        brow = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
-        cb = QBtn(text='Cancel', bg=C['card3']); sb = QBtn(text='Save', bg=C['success'])
-        def _save(*_):
-            if len(sel) < 2: return
-            if is_e:
-                state['super_sets'][ssn]['selected_sets'] = list(sel)
-            else:
-                n = nt.text.strip()
-                if not n or n in state['super_sets']: return
-                state['super_sets'][n] = {'selected_sets': list(sel),
-                                          'sets': list(state['activity_sets'].keys())}
-            save_data(["structure"]); p[0].dismiss(); self.on_enter_refresh()
-        cb.bind(on_press=lambda *_: p[0].dismiss()); sb.bind(on_press=_save)
-        brow.add_widget(cb); brow.add_widget(sb); body.add_widget(brow)
-        p[0] = make_popup(f'Edit Super Set: {ssn}' if is_e else 'Create Super Set',
-                          body, (0.85, 0.88)); p[0].open()
-
-    def _del_super(self, n):
-        state['super_sets'].pop(n,None); save_data(["structure"]); self.on_enter_refresh()
 
     def on_pre_enter(self): self.on_enter_refresh()
 
@@ -4838,7 +3099,46 @@ class TimeBlockScreen(Screen):
                 actions = BoxLayout(orientation='horizontal', spacing=dp(10))
                 actions.add_widget(QLabel(text=f"{block_count} Blocks", size=12, color=C['text2']))
                 
-                edit_btn = QBtn(text='Edit', bg=C['card3'], size_hint_x=None, width=dp(60), h=dp(30))
+                is_daily = r_data.get('is_daily', False)
+                is_override = (override == r_name)
+
+                # 1. Daily Toggle Button
+                daily_btn = QBtn(
+                    text='★ Daily' if is_daily else '☆ Set Daily',
+                    bg=C['success'] if is_daily else C['card3'],
+                    size_hint_x=None, width=dp(90), h=dp(30)
+                )
+                def _toggle_daily(*_, n=r_name, current=is_daily):
+                    if not current: # Turning ON
+                        for k in state['tb_routines']:
+                            state['tb_routines'][k]['is_daily'] = False
+                        state['tb_routines'][n]['is_daily'] = True
+                        if state.get('tb_today_override') == n:
+                            state['tb_today_override'] = None
+                    else: # Turning OFF
+                        state['tb_routines'][n]['is_daily'] = False
+                    save_data(["structure"])
+                    self.on_enter_refresh()
+                daily_btn.bind(on_press=_toggle_daily)
+                actions.add_widget(daily_btn)
+                
+                # 2. Activate Today Toggle (Only for Non-Daily)
+                if not is_daily:
+                    act_btn = QBtn(
+                        text='✓ Active Today' if is_override else 'Activate Today', 
+                        bg=C['warning'] if is_override else C['card3'], 
+                        size_hint_x=None, width=dp(110), h=dp(30)
+                    )
+                    def _toggle_active(*_, n=r_name, current=is_override):
+                        state['tb_today_override'] = None if current else n
+                        save_data(["structure"])
+                        self.on_enter_refresh()
+                        
+                    act_btn.bind(on_press=_toggle_active)
+                    actions.add_widget(act_btn)
+                
+                # 3. Edit Button
+                edit_btn = QBtn(text='Edit', bg=C['accent'], size_hint_x=None, width=dp(60), h=dp(30))
                 edit_btn.bind(on_press=lambda x, n=r_name: self._edit_routine(n))
                 actions.add_widget(edit_btn)
                 
@@ -4906,6 +3206,15 @@ class BlockStudyScreen(Screen):
         self.time_left = 0
         self._timer_event = None
 
+        # Setup State Variables
+        self.num_blocks = 4
+        self.timer_type = '25/5'
+        self.custom_work = 25
+        self.custom_break = 5
+        self.use_categories = False
+        self.selected_categories = {}
+        self.block_names = [f"Block {i+1}" for i in range(20)]
+
     def on_enter_refresh(self):
         self.root_box.clear_widgets()
         
@@ -4921,42 +3230,298 @@ class BlockStudyScreen(Screen):
             self._render_progression_map()
 
     def _render_setup(self):
-        inner = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(14))
+        sv = ScrollView()
+        inner = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(15), size_hint_y=None)
+        inner.bind(minimum_height=inner.setter('height'))
         
+        # --- Timer Configuration ---
+        inner.add_widget(QLabel(text='Timer Configuration:', size=14, bold=True, size_hint_y=None, height=dp(20)))
+        timer_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        
+        b25 = QBtn(text='25 / 5', bg=C['accent2'] if self.timer_type == '25/5' else C['card3'])
+        b50 = QBtn(text='50 / 10', bg=C['accent2'] if self.timer_type == '50/10' else C['card3'])
+        bcu = QBtn(text='Custom', bg=C['purple'] if self.timer_type == 'custom' else C['card3'])
+
+        def _set_timer(t):
+            self.timer_type = t
+            self.on_enter_refresh()
+
+        b25.bind(on_press=lambda *_: _set_timer('25/5'))
+        b50.bind(on_press=lambda *_: _set_timer('50/10'))
+        bcu.bind(on_press=lambda *_: _set_timer('custom'))
+        
+        timer_row.add_widget(b25)
+        timer_row.add_widget(b50)
+        timer_row.add_widget(bcu)
+        inner.add_widget(timer_row)
+
+        if self.timer_type == 'custom':
+            cust_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+            cw_in = TextInput(text=str(self.custom_work), hint_text='Work (min)', background_color=C['card3'], foreground_color=C['text'])
+            cb_in = TextInput(text=str(self.custom_break), hint_text='Break (min)', background_color=C['card3'], foreground_color=C['text'])
+            def _save_cust(*_):
+                try:
+                    self.custom_work = int(cw_in.text)
+                    self.custom_break = int(cb_in.text)
+                except: pass
+            cw_in.bind(text=_save_cust)
+            cb_in.bind(text=_save_cust)
+            cust_row.add_widget(cw_in)
+            cust_row.add_widget(cb_in)
+            inner.add_widget(cust_row)
+
+        # --- Number of Blocks ---
         inner.add_widget(QLabel(text='Number of Study Blocks:', size=14, bold=True, size_hint_y=None, height=dp(20)))
-        self.blocks_input = TextInput(text='4', multiline=False, background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(46))
-        inner.add_widget(self.blocks_input)
+        nb_in = TextInput(text=str(self.num_blocks), background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(46))
+        def _update_num(*_):
+            try: 
+                self.num_blocks = int(nb_in.text)
+                self.on_enter_refresh()
+            except: pass
+        nb_in.bind(on_text_validate=_update_num)
+        inner.add_widget(nb_in)
 
-        inner.add_widget(QLabel(text='Study (min) / Break (min):', size=14, bold=True, size_hint_y=None, height=dp(20)))
-        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
-        self.work_input = TextInput(text='50', multiline=False, background_color=C['card3'], foreground_color=C['text'])
-        self.break_input = TextInput(text='10', multiline=False, background_color=C['card3'], foreground_color=C['text'])
-        row.add_widget(self.work_input)
-        row.add_widget(self.break_input)
-        inner.add_widget(row)
+        # --- Categories Toggle ---
+        cat_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        cat_row.add_widget(QLabel(text='Use Categories:', size=14, bold=True, size_hint_x=0.7))
+        cat_tog = QBtn(text='ON' if self.use_categories else 'OFF', bg=C['success'] if self.use_categories else C['card3'], size_hint_x=0.3)
+        def _tog_cat(*_):
+            self.use_categories = not self.use_categories
+            self.on_enter_refresh()
+        cat_tog.bind(on_press=_tog_cat)
+        cat_row.add_widget(cat_tog)
+        inner.add_widget(cat_row)
 
-        inner.add_widget(Sp())
+        # --- Dynamic View (Categories or Custom Names) ---
+        dyn_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
+        dyn_box.bind(minimum_height=dyn_box.setter('height'))
+
+        if self.use_categories:
+            mng_btn = QBtn(text='Manage Categories ✎', bg=C['card3'], size_hint_y=None, height=dp(46))
+            mng_btn.bind(on_press=self._manage_categories_dialog)
+            dyn_box.add_widget(mng_btn)
+
+            cats = state.get('block_study_categories', {})
+            if not cats:
+                dyn_box.add_widget(QLabel(text='No categories available. Manage them first.', size=12, color=C['text2'], size_hint_y=None, height=dp(30)))
+            else:
+                for cat in cats.keys():
+                    r = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+                    r.add_widget(QLabel(text=cat, size=13))
+                    is_sel = self.selected_categories.get(cat, False)
+                    b = QBtn(text='Selected' if is_sel else 'Select', bg=C['success'] if is_sel else C['card3'], size_hint_x=None, width=dp(100))
+                    def _sc(btn, c=cat, curr=is_sel):
+                        self.selected_categories[c] = not curr
+                        self.on_enter_refresh()
+                    b.bind(on_press=_sc)
+                    r.add_widget(b)
+                    dyn_box.add_widget(r)
+        else:
+            dyn_box.add_widget(QLabel(text='Name your blocks (optional):', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
+            n = self.num_blocks if self.num_blocks > 0 else 4
+            for i in range(min(n, 12)): 
+                ti = TextInput(text=self.block_names[i], background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+                def _st(instance, value, idx=i):
+                    self.block_names[idx] = value
+                ti.bind(text=_st)
+                dyn_box.add_widget(ti)
+            if n > 12:
+                dyn_box.add_widget(QLabel(text=f'... and {n-12} more', size=11, color=C['text2'], size_hint_y=None, height=dp(20)))
+
+        inner.add_widget(dyn_box)
+        inner.add_widget(Sp(size_hint_y=None, height=dp(10)))
         
-        start_btn = QBtn(text='Generate & Start Sequence', bg=C['accent2'], h=dp(56), radius=12)
+        start_btn = QBtn(text='Generate & Start Sequence', bg=C['accent2'], h=dp(56), radius=12, size_hint_y=None)
         start_btn.bind(on_press=self._generate_sequence)
         inner.add_widget(start_btn)
 
-        self.root_box.add_widget(inner)
+        sv.add_widget(inner)
+        self.root_box.add_widget(sv)
+
+    def _manage_categories_dialog(self, *_):
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+
+        add_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        cat_in = TextInput(hint_text='New Category...', background_color=C['card3'], foreground_color=C['text'], multiline=False)
+        add_btn = QBtn(text='+', bg=C['success'], size_hint_x=None, width=dp(46))
+        
+        def _add_cat(*_):
+            c = cat_in.text.strip()
+            if c:
+                cats = state.setdefault('block_study_categories', {})
+                if c not in cats:
+                    cats[c] = []
+                    save_data(['structure'])
+                    cat_in.text = ''
+                    _refresh_cats()
+        
+        add_btn.bind(on_press=_add_cat)
+        cat_in.bind(on_text_validate=_add_cat)
+        add_row.add_widget(cat_in)
+        add_row.add_widget(add_btn)
+        body.add_widget(add_row)
+
+        sv = ScrollView()
+        cat_list = GridLayout(cols=1, spacing=dp(5), size_hint_y=None)
+        cat_list.bind(minimum_height=cat_list.setter('height'))
+        sv.add_widget(cat_list)
+        body.add_widget(sv)
+
+        def _refresh_cats():
+            cat_list.clear_widgets()
+            cats = state.get('block_study_categories', {})
+            for cat_name, subjects in cats.items():
+                r = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(5))
+                r.add_widget(QLabel(text=cat_name, size=13))
+                eb = QBtn(text='Subjects ✎', bg=C['accent'], size_hint_x=None, width=dp(100))
+                db = QBtn(text='X', bg=C['danger'], size_hint_x=None, width=dp(46))
+
+                eb.bind(on_press=lambda *_, c=cat_name: self._manage_subjects_dialog(c))
+                def _del(*_, c=cat_name):
+                    del state['block_study_categories'][c]
+                    save_data(['structure'])
+                    _refresh_cats()
+                    self.on_enter_refresh() 
+                db.bind(on_press=_del)
+                r.add_widget(eb)
+                r.add_widget(db)
+                cat_list.add_widget(r)
+
+        _refresh_cats()
+        p = [None]
+        cb = QBtn(text='Close', bg=C['card3'], size_hint_y=None, height=dp(46))
+        cb.bind(on_press=lambda *_: [p[0].dismiss(), self.on_enter_refresh()])
+        body.add_widget(cb)
+
+        p[0] = make_popup('Manage Categories', body, (0.85, 0.7))
+        p[0].open()
+
+    def _manage_subjects_dialog(self, cat_name):
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+
+        add_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        sub_in = TextInput(hint_text='New Subject...', background_color=C['card3'], foreground_color=C['text'], multiline=False)
+        add_btn = QBtn(text='+', bg=C['success'], size_hint_x=None, width=dp(46))
+        
+        def _add_sub(*_):
+            s = sub_in.text.strip()
+            if s:
+                state['block_study_categories'][cat_name].append(s)
+                save_data(['structure'])
+                sub_in.text = ''
+                _refresh_subs()
+        
+        add_btn.bind(on_press=_add_sub)
+        sub_in.bind(on_text_validate=_add_sub)
+        add_row.add_widget(sub_in)
+        add_row.add_widget(add_btn)
+        body.add_widget(add_row)
+
+        sv = ScrollView()
+        sub_list = GridLayout(cols=1, spacing=dp(5), size_hint_y=None)
+        sub_list.bind(minimum_height=sub_list.setter('height'))
+        sv.add_widget(sub_list)
+        body.add_widget(sv)
+
+        def _refresh_subs():
+            sub_list.clear_widgets()
+            for sub in state['block_study_categories'].get(cat_name, []):
+                r = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(5))
+                r.add_widget(QLabel(text=sub, size=12))
+                db = QBtn(text='X', bg=C['danger'], size_hint_x=None, width=dp(46))
+                def _del(*_, s=sub):
+                    state['block_study_categories'][cat_name].remove(s)
+                    save_data(['structure'])
+                    _refresh_subs()
+                db.bind(on_press=_del)
+                r.add_widget(db)
+                sub_list.add_widget(r)
+
+        _refresh_subs()
+        p = [None]
+        cb = QBtn(text='Close', bg=C['card3'], size_hint_y=None, height=dp(46))
+        cb.bind(on_press=lambda *_: p[0].dismiss())
+        body.add_widget(cb)
+
+        p[0] = make_popup(f'{cat_name}', body, (0.8, 0.6))
+        p[0].open()
 
     def _generate_sequence(self, *args):
         try:
-            blocks = int(self.blocks_input.text.strip())
-            w_min = int(self.work_input.text.strip())
-            b_min = int(self.break_input.text.strip())
+            blocks = int(self.num_blocks)
+            if self.timer_type == '25/5':
+                w_min, b_min = 25, 5
+            elif self.timer_type == '50/10':
+                w_min, b_min = 50, 10
+            else:
+                w_min = int(self.custom_work)
+                b_min = int(self.custom_break)
         except:
             info_popup('Invalid Input', 'Please enter valid integers.')
             return
 
+        if blocks <= 0 or w_min <= 0:
+            info_popup('Invalid Input', 'Values must be greater than 0.')
+            return
+
         self.sequence = []
-        for i in range(blocks):
-            self.sequence.append({"type": "study", "duration": w_min * 60, "name": f"Study Block {i+1}", "status": "pending"})
-            if i < blocks - 1:
-                self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
+
+        if self.use_categories:
+            active_cats = [c for c, v in self.selected_categories.items() if v]
+            if not active_cats:
+                info_popup('Selection Empty', 'Please select at least one category.')
+                return
+            
+            cats_data = state.get('block_study_categories', {})
+            has_subs = any(len(cats_data.get(c, [])) > 0 for c in active_cats)
+            if not has_subs:
+                info_popup('Empty Categories', 'The selected categories have no subjects!')
+                return
+
+            import random
+            
+            # Balance Distribution
+            counts = {}
+            k = len(active_cats)
+            base = blocks // k
+            rem = blocks % k
+            for i, c in enumerate(active_cats):
+                counts[c] = base + (1 if i < rem else 0)
+
+            cat_seq = []
+            while len(cat_seq) < blocks:
+                for c in active_cats:
+                    if counts[c] > 0:
+                        cat_seq.append(c)
+                        counts[c] -= 1
+                        if len(cat_seq) >= blocks: break
+
+            sub_queues = {}
+            for c in active_cats:
+                items = list(cats_data.get(c, []))
+                random.shuffle(items)
+                sub_queues[c] = items
+
+            for i, cat in enumerate(cat_seq):
+                if not sub_queues[cat]:
+                    items = list(cats_data.get(cat, []))
+                    random.shuffle(items)
+                    sub_queues[cat] = items
+                
+                subj = sub_queues[cat].pop(0) if sub_queues[cat] else "Undefined"
+                b_name = f"{cat}: {subj}"
+
+                self.sequence.append({"type": "study", "duration": w_min * 60, "name": b_name, "status": "pending"})
+                if i < blocks - 1 and b_min > 0:
+                    self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
+        else:
+            for i in range(blocks):
+                b_name = self.block_names[i] if i < len(self.block_names) and self.block_names[i] else f"Study Block {i+1}"
+                self.sequence.append({"type": "study", "duration": w_min * 60, "name": b_name, "status": "pending"})
+                if i < blocks - 1 and b_min > 0:
+                    self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
         
         self.current_step = 0
         self.is_running = False
@@ -5005,7 +3570,6 @@ class BlockStudyScreen(Screen):
             bullet = QLabel(text='●', size=20, color=color, pos_hint={'center_x': 0.5, 'center_y': 0.5})
             graphic_col.add_widget(bullet)
             
-            # Draw connecting line to the next item
             if idx < len(self.sequence) - 1:
                 line = Widget(size_hint=(None, None), size=(dp(2), dp(50)), pos_hint={'center_x': 0.5, 'y': -0.5})
                 _apply_bg(line, C['text3'] if idx >= self.current_step else C['success'])
@@ -5050,10 +3614,15 @@ class BlockStudyScreen(Screen):
             self._timer_event.cancel()
             self.is_running = False
             
+            # Auto progress and append time studied if it was a study block
+            if self.sequence[self.current_step]['type'] == 'study':
+                # Distribute back into global daily study tracker
+                _add_study_time(self.sequence[self.current_step]['duration'])
+
             if self.current_step < len(self.sequence) - 1:
                 self.current_step += 1
                 self.time_left = self.sequence[self.current_step]["duration"]
-                self.on_enter_refresh() # Re-render map to move the active bullet down
+                self.on_enter_refresh()
             else:
                 info_popup('Sequence Complete', 'Great job! You finished the Block Study.')
                 self._end_sequence()
@@ -5064,7 +3633,7 @@ class BlockStudyScreen(Screen):
         self.on_enter_refresh()
 
     def on_pre_enter(self): self.on_enter_refresh()
-
+    
 # ═══════════════════════════════════════════════════════════
 # TIME-BLOCK EDITOR SCREEN (Native Tablet Creation)
 # ═══════════════════════════════════════════════════════════
@@ -5111,9 +3680,16 @@ class TimeBlockEditorScreen(Screen):
         add_block_btn = QBtn(text='+ Add Block', bg=C['success'])
         add_block_btn.bind(on_press=self._add_block_popup)
         
-        daily_btn = QBtn(text='Daily: ON' if is_daily else 'Daily: OFF', bg=C['warning'] if is_daily else C['card3'])
+        daily_btn = QBtn(text='★ Daily Routine' if is_daily else '☆ Set as Daily', bg=C['success'] if is_daily else C['card3'])
         def _toggle_daily(*_):
-            r_data['is_daily'] = not is_daily
+            if not is_daily:
+                for k in state['tb_routines']:
+                    state['tb_routines'][k]['is_daily'] = False
+                r_data['is_daily'] = True
+                if state.get('tb_today_override') == self.current_routine_name:
+                    state['tb_today_override'] = None
+            else:
+                r_data['is_daily'] = False
             save_data(["structure"])
             self.on_enter_refresh()
         daily_btn.bind(on_press=_toggle_daily)
@@ -5460,10 +4036,8 @@ def get_main_widget():
     _apply_bg(root, C['bg'])
 
     sm_ref = ScreenManager(transition=NoTransition())
-    for Scr in [HomeScreen, TodayScreen, RoutinesScreen, WeeklyScreen,
-                DayEditorScreen, PomodoroScreen, SelfStudyScreen, ExamsScreen,
-                ActivitySetsScreen, SpacedRepetitionScreen,
-                SyncScreen, ScreenSaverScreen, CurrentBlockScreen, 
+    for Scr in [HomeScreen, TodayScreen,
+                PomodoroScreen, ExamsScreen, SpacedRepetitionScreen, ScreenSaverScreen, CurrentBlockScreen, 
                 TimeBlockScreen, TimeBlockEditorScreen, BlockStudyScreen]:
         sm_ref.add_widget(Scr())
 
@@ -5483,7 +4057,6 @@ def get_main_widget():
 
     # Activity notifications
     bg_schedule('activity_notif',  _check_activity_notification, 60)
-    bg_schedule('study_block_notif', _check_study_block_notification, 60)
     # SR auto-review nudge (10 min after startup)
     Clock.schedule_once(_auto_show_sr_review, 600)
 
@@ -5504,15 +4077,16 @@ def get_main_widget():
     Clock.schedule_once(_schedule_midnight_check, 0)
 
     def _on_pause(*args):
-        # When the user presses the power button or home
+        # Triggered when the tablet screen turns off
         suspend_bg()
         save_data(["study"])
         return True # Allows the app to stay in RAM
     
     def _on_resume(*args):
         save_data(["study"])
-        save_data(["study"])
-        resume_bg()
+        # CRITICAL: Only resume background UI ticks if we are NOT on the screensaver
+        if sm_ref and sm_ref.current != 'screensaver':
+            resume_bg()
         _sr_process_missed()
     Window.bind(on_pause=_on_pause)    
     Window.bind(on_resume=_on_resume)
