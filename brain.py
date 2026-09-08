@@ -1,12 +1,11 @@
 """
 Quilo Tablet Study Tool — brain.py
 Push files:
-  adb push brain.py  /sdcard/Quilo/brain.py
-  adb push logo.png  /sdcard/Quilo/logo.png
-Sync import:
-  adb push quilo_data.json /sdcard/Quilo/quilo_import.json  then tap Sync > Import
-Sync export:
-  tap Sync > Export  then:  adb pull /sdcard/Quilo/quilo_export.json
+  adb push brain.py    /sdcard/Quilo/brain.py
+  adb push logo.png    /sdcard/Quilo/logo.png
+  adb push alert.wav   /sdcard/Quilo/alert.wav   (optional — timer-end sound;
+                                                   the red screensaver flash
+                                                   still happens without it)
 """
 
 import json, os, uuid, random, re, time
@@ -19,15 +18,14 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
-#from kivy.core.text import LabelBase
-#LabelBase.register(name='Icons', fn_regular='material-icons.ttf')
+from kivy.core.audio import SoundLoader
 from kivy.uix.button import Button
 from kivy.uix.textinput import TextInput
 from kivy.uix.popup import Popup
 from kivy.uix.widget import Widget
 from kivy.uix.image import Image
 from kivy.uix.behaviors import ButtonBehavior
-from kivy.graphics import Color, RoundedRectangle, Rectangle, Line
+from kivy.graphics import Color, RoundedRectangle, Rectangle, Line, Triangle
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
 from kivy.utils import get_color_from_hex
@@ -47,6 +45,7 @@ SYNC_FLUSH_ACK   = "/sdcard/Quilo/.sync_flush_ack"
 SYNC_PUSH_FLAG   = "/sdcard/Quilo/.sync_push"
 SYNC_PUSH_ACK    = "/sdcard/Quilo/.sync_push_ack"
 LOGO_FILE   = "/sdcard/Quilo/logo.png"
+ALERT_SOUND_FILE = "/sdcard/Quilo/alert.wav"
 BRAIN_LOG   = "/sdcard/Quilo/brain.log"
 SR_FILE       = "/sdcard/Quilo/spaced_repetition.json"
 SR_IMPORT_FILE= "/sdcard/Quilo/spaced_repetition_import.json"
@@ -87,17 +86,6 @@ C = {
     'text2':    get_color_from_hex('#94a3b8ff'),
     'text3':    get_color_from_hex('#475569ff'),
     'transp':   (0, 0, 0, 0),
-}
-
-ICONS = {
-    'anchor': '\uF035',      # ⚓
-    'pencil': '\uF3EB',      # ✎
-    'clock': '\uF150',       # ⏰
-    'check_empty': '\uF131', # ☐
-    'check_done': '\uF132',  # ☑
-    'settings': '\uF1C6',    # ⚙️
-    'trash': '\uF1F8',       # 🗑️
-    'add': '\uF415',         # +
 }
 
 # ═══════════════════════════════════════════════════════════
@@ -216,7 +204,7 @@ _IMPORT_KEYS = ['routines', 'current_routine', 'routine_schedules',
                 'last_weekly_reset', 'streak_freezes', 'exam_todos', 'mini_todos',
                 'sr_items', 'sr_last_processed_date',
                 'tb_routines', 'tb_today_override',
-                'block_study_categories',]
+                'block_study_categories', 'block_study_templates',]
 
 # ═══════════════════════════════════════════════════════════
 # DATA
@@ -305,25 +293,17 @@ def _write_json_atomic(path: str, data_dict: dict) -> None:
         os.fsync(f_out.fileno())
     os.remove(tmp_path)
 
-# ── NEW save_data in brain.py ────────────────────────────────────────────────
 def save_data(touched_groups=None):
     """
     touched_groups: list of group names whose data actually changed this call.
     Returns True if quilo_data.json was written successfully.
     """
     global _saved_ts
-    # Fix: Safely handle default parameter without breaking empty lists
     if touched_groups is None:
         touched_groups = ["study"]
 
     try:
         os.makedirs("/sdcard/Quilo", exist_ok=True)
-        today_s = datetime.now().strftime('%Y-%m-%d')
-        
-        # Fix: Check the list directly
-        study_touched = 'study' in touched_groups
-        if study_touched or state.get('today_study_time', 0) > 0:
-            state['last_reset_date'] = today_s
             
         d = {k: state.get(k) for k in _IMPORT_KEYS}
         d['last_modified'] = datetime.now().isoformat()
@@ -422,8 +402,11 @@ def check_streak_status():
         save_data(["study"])
         _brain_log(f"Streak freeze used; streak preserved at {state.get('current_streak')} days")
     else:
-        state['current_streak'] = 0
-        state['streak_freezes'] = 0  # Clear any insufficient freezes
+        state['current_streak']   = 0
+        state['streak_freezes']   = 0    # Clear any insufficient freezes
+        state['last_streak_date'] = None # Don't leave a stale date behind —
+                                          # a lingering date here is what let a
+                                          # "broken" streak look alive again later.
         save_data(["study"])
         _brain_log("Streak broken due to missed day and no freezes remaining")
 
@@ -476,7 +459,7 @@ def import_from_file(path):
             "structure": ["routines", "routines_enabled", "routine_schedules",
                           "day_groups", "exams",
                           "tb_routines", "tb_today_override",
-                          "block_study_categories",],
+                          "block_study_categories", "block_study_templates",],
             "todos":     ["exam_todos", "mini_todos",],
             "sr":        ["sr_items", "sr_last_processed_date"],
             "settings":  ["weekly_goal_hours", "screensaver_mode"],
@@ -973,6 +956,150 @@ class Card(BoxLayout):
                 RoundedRectangle(pos=w.pos, size=w.size, radius=[dp(w._radius)])
         self.bind(pos=_draw, size=_draw)
         _draw(self)
+
+class _PauseIcon(Widget):
+    """Two vertical bars, drawn to size — no font involved."""
+    def __init__(self, color=None, **kw):
+        super().__init__(**kw)
+        self.icon_color = color or C['text']
+        self.bind(pos=self._draw, size=self._draw)
+
+    def _draw(self, *_):
+        self.canvas.clear()
+        w, h = self.width, self.height
+        if w <= 0 or h <= 0:
+            return
+        bar_w = w * 0.30
+        gap   = w * 0.18
+        x0    = self.x + (w - 2 * bar_w - gap) / 2
+        with self.canvas:
+            Color(*self.icon_color)
+            Rectangle(pos=(x0, self.y), size=(bar_w, h))
+            Rectangle(pos=(x0 + bar_w + gap, self.y), size=(bar_w, h))
+
+class _PlayIcon(Widget):
+    """A right-pointing triangle, drawn to size — no font involved."""
+    def __init__(self, color=None, **kw):
+        super().__init__(**kw)
+        self.icon_color = color or C['text']
+        self.bind(pos=self._draw, size=self._draw)
+
+    def _draw(self, *_):
+        self.canvas.clear()
+        w, h = self.width, self.height
+        if w <= 0 or h <= 0:
+            return
+        with self.canvas:
+            Color(*self.icon_color)
+            Triangle(points=[self.x, self.y + h,
+                              self.x, self.y,
+                              self.x + w, self.y + h / 2])
+
+class _CheckboxIcon(Widget):
+    """A square outline, or a filled square with a check tick — drawn to
+    size, so it never depends on a font having the right glyph."""
+    def __init__(self, checked=False, color=None, **kw):
+        super().__init__(**kw)
+        self.checked    = checked
+        self.icon_color = color or C['text']
+        self.bind(pos=self._draw, size=self._draw)
+
+    def set_checked(self, checked, color=None):
+        self.checked = checked
+        if color is not None:
+            self.icon_color = color
+        self._draw()
+
+    def _draw(self, *_):
+        self.canvas.clear()
+        s = min(self.width, self.height) * 0.62
+        if s <= 0:
+            return
+        x0, y0 = self.center_x - s / 2, self.center_y - s / 2
+        with self.canvas:
+            if self.checked:
+                Color(*self.icon_color)
+                RoundedRectangle(pos=(x0, y0), size=(s, s), radius=[dp(3)])
+                Color(1, 1, 1, 1)
+                Line(points=[x0 + s * 0.20, y0 + s * 0.50,
+                             x0 + s * 0.42, y0 + s * 0.26,
+                             x0 + s * 0.82, y0 + s * 0.76],
+                     width=dp(2.2), cap='round')
+            else:
+                Color(*self.icon_color)
+                Line(points=[x0, y0, x0 + s, y0, x0 + s, y0 + s,
+                             x0, y0 + s, x0, y0], width=dp(2))
+
+def _set_checkbox_icon(btn, checked, color_done=None, color_undone=None):
+    """Attach (once) or refresh a _CheckboxIcon centered inside a QBtn,
+    replacing crude text glyphs like '[ ]' / 'Done' / 'v' with a drawn
+    checkbox. Leaves the button's own bg color / click binding untouched."""
+    icon = getattr(btn, '_checkbox_icon', None)
+    if icon is None:
+        btn.text = ''
+        icon = _CheckboxIcon(size_hint=(None, None))
+        def _sync(*_):
+            s = min(btn.width, btn.height) * 0.6
+            icon.size = (s, s)
+            icon.pos  = (btn.center_x - s / 2, btn.center_y - s / 2)
+        btn.bind(pos=_sync, size=_sync)
+        btn._checkbox_icon = icon
+        btn.add_widget(icon)
+        _sync()
+    icon.set_checked(checked, color=(color_done or (1, 1, 1, 1)) if checked
+                               else (color_undone or C['text2']))
+
+class IconTextBtn(ButtonBehavior, BoxLayout):
+    """Drop-in look-alike for QBtn (same bg/tc/size/bold/h/radius kwargs,
+    plus a live .text property and .set_color()) that shows a small vector
+    play/pause icon next to the label instead of a leading '||' or '>'."""
+    def __init__(self, icon='pause', text='', bg=None, tc=None, size=13,
+                 bold=True, h=dp(46), radius=10, **kw):
+        super().__init__(orientation='horizontal', spacing=dp(8),
+                          padding=[dp(16), 0, dp(12), 0],
+                          size_hint_y=None, height=h, **kw)
+        self.bg_color = list(bg or C['accent'])
+        self._r       = radius
+        self.bind(pos=self._draw_bg, size=self._draw_bg)
+        self._draw_bg()
+
+        self._icon_box = Widget(size_hint_x=None, width=dp(20))
+        self.add_widget(self._icon_box)
+        self._label = QLabel(text=text, size=size, bold=bold,
+                              color=tc or C['text'], halign='left')
+        self.add_widget(self._label)
+        self._icon = None
+        self.set_icon(icon)
+
+    def _draw_bg(self, *_):
+        self.canvas.before.clear()
+        with self.canvas.before:
+            Color(*self.bg_color)
+            RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(self._r)])
+
+    def set_color(self, color):
+        self.bg_color = list(color)
+        self._draw_bg()
+
+    def set_icon(self, icon):
+        self._icon_box.clear_widgets()
+        cls = _PauseIcon if icon == 'pause' else _PlayIcon
+        self._icon = cls(color=self._label.color, size_hint=(None, None),
+                          size=(dp(16), dp(16)))
+        def _sync(*_):
+            self._icon.pos = (self._icon_box.center_x - self._icon.width / 2,
+                               self._icon_box.center_y - self._icon.height / 2)
+        self._icon_box.bind(pos=_sync, size=_sync)
+        self._icon_box.add_widget(self._icon)
+        _sync()
+
+    @property
+    def text(self):
+        return self._label.text
+
+    @text.setter
+    def text(self, v):
+        self._label.text = v
 
 class Divider(Widget):
     def __init__(self, **kw):
@@ -1614,14 +1741,18 @@ class HomeScreen(Screen):
         self._update_stats(0)
 
     def _update_stats(self, dt):
-        today_s = datetime.now().strftime('%Y-%m-%d')
-        yest_s  = (datetime.now().date() - timedelta(days=1)).strftime('%Y-%m-%d')
+        # Re-validate the streak against today's date before displaying it.
+        # This used to be approximated locally here (today/yesterday check),
+        # but that copy didn't know about streak freezes, so it could show
+        # "0d" for a streak that check_streak_status() would actually still
+        # preserve — and the real count would then jump back once the
+        # authoritative check finally ran (e.g. after the next study
+        # session). Running the authoritative check right here keeps the
+        # two from ever disagreeing.
+        check_streak_status()
 
         # ── Streak ──
-        streak = state.get('current_streak', 0)
-        last_s = state.get('last_streak_date')
-        if last_s not in (today_s, yest_s):
-            streak = 0
+        streak  = state.get('current_streak', 0)
         longest = state.get('longest_streak', 0)
         if hasattr(self, '_streak_lbl'):
             self._streak_lbl.text = f'{streak}d'
@@ -1694,6 +1825,64 @@ class HomeScreen(Screen):
         self.on_enter_refresh()
 
 # ═══════════════════════════════════════════════════════════
+# TIMER-END ALERT (shared by Pomodoro and Block Study)
+# ═══════════════════════════════════════════════════════════
+_alert_sound         = None
+_alert_sound_checked = False
+
+def _play_alert_sound():
+    """Play the timer-end sound if one has been dropped in place.
+
+    Pushed the same way as brain.py/logo.png (see the module docstring) —
+    adb push it to ALERT_SOUND_FILE — instead of bundled into the APK, so
+    it can be swapped or removed without a rebuild. A short .wav plays back
+    with the least fuss; ffpyplayer (already a requirement) will also
+    happily decode mp3/ogg/mp4-audio if that's what's pushed instead —
+    just point ALERT_SOUND_FILE at it.
+
+    Checked once per run rather than on every call: if the file shows up
+    after this already ran and found nothing, a restart picks it up, same
+    as brain.py itself. Missing file or a failed load is silent — the red
+    screensaver flash still fires either way, so a timer end is never
+    completely silent *and* invisible.
+    """
+    global _alert_sound, _alert_sound_checked
+    if not _alert_sound_checked:
+        _alert_sound_checked = True
+        if os.path.exists(ALERT_SOUND_FILE):
+            try:
+                _alert_sound = SoundLoader.load(ALERT_SOUND_FILE)
+            except Exception as e:
+                _brain_log(f"Alert sound failed to load: {e}")
+    if _alert_sound:
+        try:
+            _alert_sound.stop()
+            _alert_sound.play()
+        except Exception as e:
+            _brain_log(f"Alert sound failed to play: {e}")
+
+def _trigger_timer_alert(phase_text):
+    """Fire the shared 'a timer just ended' notification: red screensaver
+    flash + sound. Pomodoro and Block Study both funnel through here so a
+    block finishing gets the same cue a Pomodoro session already did —
+    Block Study used to advance silently with no signal at all."""
+    global sm_ref
+    pomo_state['alert']       = True
+    pomo_state['alert_phase'] = phase_text
+    _play_alert_sound()
+    if sm_ref:
+        ss = sm_ref.get_screen('screensaver')
+        already_there = sm_ref.current == 'screensaver'
+        if not already_there:
+            ss._prev_screen = sm_ref.current
+        sm_ref.current = 'screensaver'
+        if already_there:
+            # current was unchanged, so on_pre_enter (and its forced
+            # repaint) never fires — force the alert to paint now instead
+            # of waiting for the next scheduled tick.
+            ss._update(0)
+
+# ═══════════════════════════════════════════════════════════
 # SCREEN SAVER
 # ═══════════════════════════════════════════════════════════
 class ScreenSaverScreen(Screen):
@@ -1702,12 +1891,16 @@ class ScreenSaverScreen(Screen):
         self._prev_screen   = 'home'
         self._anim_ev       = None
         self._t             = 0.0
-        self._last_bg_minute = -1
         root = FloatLayout()
 
         # ── Background canvas widget ──────────────────────────
         self._bg = Widget(size_hint=(1, 1), pos_hint={'x': 0, 'y': 0})
         root.add_widget(self._bg)
+        # Bound (not just drawn from _update on a timer) so the background
+        # always repaints at whatever size this widget truly has right now —
+        # see _redraw_bg for why that matters.
+        self._bg.bind(pos=self._redraw_bg, size=self._redraw_bg)
+        self._redraw_bg()
 
         # ── Normal screensaver: big centered clock ────────────
         self._clock_lbl = QLabel(
@@ -1748,8 +1941,8 @@ class ScreenSaverScreen(Screen):
             opacity=0)
         root.add_widget(self._pomo_hint)
 
-        self._pomo_pause_btn = QBtn(
-            text='||  Pause', bg=C['warning'], size=14, radius=12,
+        self._pomo_pause_btn = IconTextBtn(
+            icon='pause', text='Pause', bg=C['warning'], size=14, radius=12,
             h=dp(54), size_hint_x=None, width=dp(210),
             pos_hint={'center_x': 0.5, 'center_y': 0.16},
             opacity=0, disabled=True)
@@ -1794,6 +1987,38 @@ class ScreenSaverScreen(Screen):
             sm_ref.get_screen('pomodoro')._toggle_pause()
         # Button text/color syncs on next _update tick automatically       
 
+    def _redraw_bg(self, *_):
+        """Paint the screensaver background at this widget's real, current
+        size. Bound to self._bg's size/pos instead of being read once when
+        the screen is entered — entering the screensaver collapses the
+        sidebar at the same moment, and the resulting layout pass can land
+        a frame or more later. Reading the size once and drawing to a fixed
+        canvas missed that: the gradient below was sized to whatever the
+        widget measured *before* the sidebar finished collapsing, so it
+        showed shifted/blocky with a stray strip of black until something
+        else happened to force a redraw. Binding here means Kivy calls this
+        again the instant the true post-layout size is known, however long
+        that takes."""
+        if pomo_state.get('alert', False):
+            return  # the per-second alert flash owns the canvas while active
+        w = self._bg.width  or 1
+        h = self._bg.height or 1
+        pomo = pomo_state['running'] or pomo_state['paused']
+        self._bg.canvas.clear()
+        if pomo:
+            with self._bg.canvas:
+                Color(0, 0, 0, 1)
+                Rectangle(pos=self._bg.pos, size=(w, h))
+        else:
+            with self._bg.canvas:
+                strips  = 50
+                strip_h = h / strips
+                for i in range(strips):
+                    t_val = (i / (strips - 1)) ** 1.6
+                    Color(0.10*(1-t_val), 0.22*(1-t_val), 0.38*(1-t_val), 1)
+                    Rectangle(pos=(self._bg.x, self._bg.y + h - (i+1)*strip_h),
+                              size=(w, strip_h + 1))
+
     def _update(self, dt):
         self._t += dt
         w = self._bg.width  or 1
@@ -1807,8 +2032,7 @@ class ScreenSaverScreen(Screen):
                 for wgt in (self._clock_lbl, self._date_lbl, self._tap_lbl,
                             self._pomo_circle, self._pomo_hint,
                             self._pomo_pause_btn):
-                    if hasattr(self, wgt.__class__.__name__):
-                        wgt.opacity  = 0
+                    wgt.opacity = 0
                 self._pomo_pause_btn.disabled = True
                 self._alert_phase_lbl.opacity = 1
                 self._alert_time_lbl.opacity  = 1
@@ -1850,14 +2074,14 @@ class ScreenSaverScreen(Screen):
             self._tap_lbl.opacity   = 1 if clk_v else 0
 
             self._ss_clock_lbl.opacity = 1 if pm_v else 0
-            if vis_key == 'clk':
-                self._last_bg_minute = -1
+            self._redraw_bg()  # gradient vs. solid-black depends on the mode
 
         # ── Pause-button label (cheap string compare) ──────────────────
         if vis_key == 'pm':
-            new_txt = '>  Resume' if pomo_state['paused'] else '||  Pause'
+            new_txt = 'Resume' if pomo_state['paused'] else 'Pause'
             if self._pomo_pause_btn.text != new_txt:
                 self._pomo_pause_btn.text = new_txt
+                self._pomo_pause_btn.set_icon('play' if pomo_state['paused'] else 'pause')
                 self._pomo_pause_btn.set_color(
                     C['success'] if pomo_state['paused'] else C['warning'])
 
@@ -1874,29 +2098,13 @@ class ScreenSaverScreen(Screen):
             self._date_lbl.text  = now.strftime('%d %B, %Y')
 
         # ── Background ─────────────────────────────────────────────────────
-        if vis_key == 'clk':
-            if self._anim_ev.timeout != 1.0:
-                self._anim_ev.timeout = 1.0
-            cur_minute = datetime.now().minute
-            if cur_minute != self._last_bg_minute:
-                self._last_bg_minute = cur_minute
-                self._bg.canvas.clear()
-                with self._bg.canvas:
-                    strips  = 50
-                    strip_h = h / strips
-                    for i in range(strips):
-                        t_val = (i / (strips - 1)) ** 1.6
-                        Color(0.10*(1-t_val), 0.22*(1-t_val), 0.38*(1-t_val), 1)
-                        Rectangle(pos=(self._bg.x, self._bg.y + h - (i+1)*strip_h),
-                                  size=(w, strip_h + 1))
-            # else: minute unchanged — leave canvas alone, gradient stays
-        else:
-            if self._anim_ev.timeout != 0.5:
-                self._anim_ev.timeout = 0.5
-            self._bg.canvas.clear()
-            with self._bg.canvas:
-                Color(0, 0, 0, 1)
-                Rectangle(pos=self._bg.pos, size=(w, h))
+        # The actual drawing lives in _redraw_bg, bound to size/pos so it is
+        # always correct for this widget's real dimensions. Neither
+        # background ever varies by the clock, so nothing here needs to
+        # redraw on a timer — only the tick rate differs by mode.
+        target_timeout = 1.0 if vis_key == 'clk' else 0.5
+        if self._anim_ev.timeout != target_timeout:
+            self._anim_ev.timeout = target_timeout
 
     def on_touch_down(self, touch):
         global sm_ref
@@ -1925,7 +2133,6 @@ class ScreenSaverScreen(Screen):
         global sm_ref
         self._t            = 0.0
         self._last_vis_key = None   # tracks which visibility branch is active
-        self._last_bg_minute = -1
         suspend_bg()
 
         if sm_ref and sm_ref.has_screen('home'):
@@ -1944,6 +2151,10 @@ class ScreenSaverScreen(Screen):
             self._anim_ev = None
 
         self._anim_ev = Clock.schedule_interval(self._update, 1.0)
+        # Paint the correct frame immediately — otherwise nothing is drawn
+        # (and stale widgets/opacities from the last time this screen was
+        # shown stay visible) until the interval's first tick fires.
+        self._update(0)
 
     def on_pre_leave(self):
         """Always cancel the animation when navigating away."""
@@ -2182,13 +2393,14 @@ class TodayScreen(Screen):
         row = Card(color=C['card'], radius=12, pad=dp(12),
                    orientation='horizontal', spacing=dp(10),
                    size_hint_y=None, height=dp(64))
-        chk = QBtn(text='Done' if done else '[ ]',
-                   bg=C['success'] if done else C['card3'],
+        chk = QBtn(text='', bg=C['success'] if done else C['card3'],
                    size=18, h=dp(44), radius=8, size_hint_x=None, width=dp(50))
+        _set_checkbox_icon(chk, done)
         def _tog(b, i=idx):
             state['mini_todos'][i]['completed'] = not state['mini_todos'][i].get('completed', False)
-            b.text = 'Done' if state['mini_todos'][i]['completed'] else '[ ]'
-            b.set_color(C['success'] if state['mini_todos'][i]['completed'] else C['card3'])
+            done2 = state['mini_todos'][i]['completed']
+            _set_checkbox_icon(b, done2)
+            b.set_color(C['success'] if done2 else C['card3'])
             save_data(['todos'])
         chk.bind(on_press=_tog)
         row.add_widget(chk)
@@ -2238,12 +2450,12 @@ class TodayScreen(Screen):
         row = Card(color=C['green_bg'] if is_now else C['card'],
                    radius=12, pad=dp(12), orientation='horizontal',
                    spacing=dp(10), size_hint_y=None, height=dp(74))
-        chk = QBtn(text='Done' if done else '[ ]',
-                   bg=C['success'] if done else C['card3'],
+        chk = QBtn(text='', bg=C['success'] if done else C['card3'],
                    size=20, h=dp(48), radius=8, size_hint_x=None, width=dp(50))
+        _set_checkbox_icon(chk, done)
         def _tog(b, a=activity):
             a['completed'] = not a.get('completed', False)
-            b.text = 'Done' if a['completed'] else '[ ]'
+            _set_checkbox_icon(b, a['completed'])
             b.set_color(C['success'] if a['completed'] else C['card3'])
             save_data(["structure"])
         chk.bind(on_press=_tog); row.add_widget(chk)
@@ -2377,9 +2589,9 @@ class PomodoroScreen(Screen):
                            halign='center', size_hint_y=None, height=dp(24))
         
         ctrl = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(10))
-        self._sb = QBtn(text='> Start',  bg=C['success'], size=15, radius=12)
-        self._pb = QBtn(text='|| Pause', bg=C['warning'], size=15, radius=12)
-        self._rb = QBtn(text='Reset',    bg=C['card3'],   size=15, radius=12)
+        self._sb = IconTextBtn(icon='play',  text='Start', bg=C['success'], size=15, radius=12)
+        self._pb = IconTextBtn(icon='pause', text='Pause', bg=C['warning'], size=15, radius=12)
+        self._rb = QBtn(text='Reset', bg=C['card3'], size=15, radius=12)
         self._sb.bind(on_press=self._start)
         self._pb.bind(on_press=self._toggle_pause)
         self._rb.bind(on_press=lambda *_: self._reset())
@@ -2427,8 +2639,8 @@ class PomodoroScreen(Screen):
         pomo_state['total']     = w
         pomo_state['_wall_time'] = time.time()
         self._sync()
-        self._sb.text = '> Start';  self._sb.set_color(C['success'])
-        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
+        self._sb.text = 'Start'; self._sb.set_icon('play'); self._sb.set_color(C['success'])
+        self._pb.text = 'Pause'; self._pb.set_icon('pause'); self._pb.set_color(C['warning'])
         self._pl.text  = 'Work Session'; self._pl.color = C['accent']
         self._prl.text = 'Work'
 
@@ -2459,28 +2671,24 @@ class PomodoroScreen(Screen):
                 _add_study_time(to_save)
             pomo_state['_work_saved_secs'] = 0
             if b > 0:
-                pomo_state.update(is_work=False, remaining=b, total=b, alert=True, alert_phase='Work Complete!')
+                pomo_state.update(is_work=False, remaining=b, total=b)
                 self._pl.text  = 'Break Time'; self._pl.color = C['success']
                 self._prl.text = 'Break'
             else:
-                pomo_state.update(is_work=True, remaining=0, total=w, alert=True, alert_phase='Work Complete!')
+                pomo_state.update(is_work=True, remaining=0, total=w)
                 self._pl.text  = 'Work Complete'; self._pl.color = C['success']
                 self._prl.text = 'Done'
+            phase_text = 'Work Complete!'
         else:
-            pomo_state.update(is_work=True, remaining=w, total=w, alert=True, alert_phase='Break Over!')
+            pomo_state.update(is_work=True, remaining=w, total=w)
             self._pl.text  = 'Work Session'; self._pl.color = C['accent']
             self._prl.text = 'Work'
+            phase_text = 'Break Over!'
 
         self._sync()
-        self._sb.text = '> Start';  self._sb.set_color(C['success'])
-        self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
-
-        global sm_ref
-        if sm_ref:
-            ss = sm_ref.get_screen('screensaver')
-            if sm_ref.current != 'screensaver':
-                ss._prev_screen = sm_ref.current
-            sm_ref.current = 'screensaver'
+        self._sb.text = 'Start'; self._sb.set_icon('play'); self._sb.set_color(C['success'])
+        self._pb.text = 'Pause'; self._pb.set_icon('pause'); self._pb.set_color(C['warning'])
+        _trigger_timer_alert(phase_text)
 
     def _sync(self):
         m, s = divmod(int(max(0, pomo_state['remaining'])), 60)
@@ -2496,9 +2704,6 @@ class PomodoroScreen(Screen):
             else:
                 self._ss_prog_lbl.text = ''
                 
-    def on_enter_refresh(self):
-        # Cleared out old _ss_sync call
-        pass
 
     def _show_custom_timer_dialog(self):
         body = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(22))
@@ -2550,9 +2755,9 @@ class PomodoroScreen(Screen):
         if pomo_state['running'] and not pomo_state['paused']: return
         pomo_state['running'] = True
         pomo_state['paused']  = False
-        self._sb.text = '[ Running ]'; self._sb.set_color(C['card3'])
+        self._sb.text = 'Running'; self._sb.set_color(C['card3'])
         pomo_state['_wall_time'] = time.time()
-        self._pb.text = '|| Pause';    self._pb.set_color(C['warning'])
+        self._pb.text = 'Pause'; self._pb.set_icon('pause'); self._pb.set_color(C['warning'])
         if self._event: self._event.cancel()
         self._event = Clock.schedule_interval(self._tick, 1)
 
@@ -2560,13 +2765,13 @@ class PomodoroScreen(Screen):
         if not pomo_state['running']: return
         if pomo_state['paused']:
             pomo_state['paused'] = False
-            self._pb.text = '|| Pause'; self._pb.set_color(C['warning'])
+            self._pb.text = 'Pause'; self._pb.set_icon('pause'); self._pb.set_color(C['warning'])
             if self._event: self._event.cancel()
             pomo_state['_wall_time'] = time.time()
             self._event = Clock.schedule_interval(self._tick, 1)
         else:
             pomo_state['paused'] = True
-            self._pb.text = '> Resume'; self._pb.set_color(C['success'])
+            self._pb.text = 'Resume'; self._pb.set_icon('play'); self._pb.set_color(C['success'])
             if self._event: self._event.cancel()
 
     def _tick(self, dt):
@@ -2667,9 +2872,9 @@ class ExamsScreen(Screen):
             for i, t in enumerate(tds):
                 row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
                 is_done = t.get('completed', False)
-                chk = QBtn(text='v' if is_done else ' ',
-                           bg=C['success'] if is_done else C['card3'],
+                chk = QBtn(text='', bg=C['success'] if is_done else C['card3'],
                            size=13, h=dp(38), radius=8, size_hint_x=None, width=dp(40))
+                _set_checkbox_icon(chk, is_done)
                 def _tog(b, idx=i, e=eid2):
                     td2 = state.setdefault('exam_todos', {}).get(e, [])
                     if idx < len(td2):
@@ -3022,12 +3227,13 @@ class CurrentBlockScreen(Screen):
             card = Card(color=bg_col, radius=12, pad=dp(12), orientation='horizontal', 
                         spacing=dp(10), size_hint_y=None, height=dp(70))
             
-            chk = QBtn(text='Done' if done else '[ ]', bg=C['success'] if done else C['card3'], 
+            chk = QBtn(text='', bg=C['success'] if done else C['card3'],
                        size=18, h=dp(46), radius=8, size_hint_x=None, width=dp(60))
+            _set_checkbox_icon(chk, done)
             
             def _tog(b, a=act):
                 a['completed'] = not a.get('completed', False)
-                b.text = 'Done' if a['completed'] else '[ ]'
+                _set_checkbox_icon(b, a['completed'])
                 b.set_color(C['success'] if a['completed'] else C['card3'])
                 save_data(["structure"])
                 
@@ -3172,7 +3378,10 @@ class TimeBlockScreen(Screen):
             "is_daily": False,
             "blocks": []
         }
-        save_data(["tb_routines"])
+        save_data(["structure"])  # "tb_routines" isn't a real group name — the
+                                   # actual field lives in "structure", so the
+                                   # old call left that group's sync timestamp
+                                   # stale despite data having changed.
         
         # Navigate to the editor screen with the new name
         if sm_ref:
@@ -3214,6 +3423,9 @@ class BlockStudyScreen(Screen):
         self.use_categories = False
         self.selected_categories = {}
         self.block_names = [f"Block {i+1}" for i in range(20)]
+        self.block_overrides = {}   # {block_index: {"work": min, "break": min}} —
+                                    # per-block timer overrides on top of the
+                                    # session-wide timer_type/custom_work/custom_break
 
     def on_enter_refresh(self):
         self.root_box.clear_widgets()
@@ -3233,7 +3445,23 @@ class BlockStudyScreen(Screen):
         sv = ScrollView()
         inner = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(15), size_hint_y=None)
         inner.bind(minimum_height=inner.setter('height'))
-        
+
+        # --- Saved Templates ---
+        templates = state.get('block_study_templates', [])
+        if templates:
+            inner.add_widget(QLabel(text='Saved Templates:', size=14, bold=True, size_hint_y=None, height=dp(20)))
+            for t_idx, tpl in enumerate(templates):
+                r = BoxLayout(spacing=dp(8), size_hint_y=None, height=dp(46))
+                load_b = QBtn(text=f"{tpl.get('name', 'Template')}  ·  {self._template_summary(tpl)}",
+                              bg=C['card3'], size=12)
+                load_b.bind(on_press=lambda *_, t=tpl: self._load_template(t))
+                del_b = QBtn(text='X', bg=C['danger'], size_hint_x=None, width=dp(44))
+                del_b.bind(on_press=lambda *_, i=t_idx: self._delete_template(i))
+                r.add_widget(load_b)
+                r.add_widget(del_b)
+                inner.add_widget(r)
+            inner.add_widget(Sp(size_hint_y=None, height=dp(4)))
+
         # --- Timer Configuration ---
         inner.add_widget(QLabel(text='Timer Configuration:', size=14, bold=True, size_hint_y=None, height=dp(20)))
         timer_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
@@ -3316,15 +3544,29 @@ class BlockStudyScreen(Screen):
                     b.bind(on_press=_sc)
                     r.add_widget(b)
                     dyn_box.add_widget(r)
+
+            dyn_box.add_widget(QLabel(text='Per-block timer overrides (optional):', size=12,
+                                       color=C['text2'], size_hint_y=None, height=dp(20)))
+            n = self.num_blocks if self.num_blocks > 0 else 4
+            for i in range(min(n, 12)):
+                r = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(40))
+                r.add_widget(QLabel(text=f'Block {i+1}', size=12, color=C['text2']))
+                r.add_widget(self._override_btn(i))
+                dyn_box.add_widget(r)
+            if n > 12:
+                dyn_box.add_widget(QLabel(text=f'... and {n-12} more', size=11, color=C['text2'], size_hint_y=None, height=dp(20)))
         else:
             dyn_box.add_widget(QLabel(text='Name your blocks (optional):', size=12, color=C['text2'], size_hint_y=None, height=dp(20)))
             n = self.num_blocks if self.num_blocks > 0 else 4
             for i in range(min(n, 12)): 
-                ti = TextInput(text=self.block_names[i], background_color=C['card3'], foreground_color=C['text'], size_hint_y=None, height=dp(40))
+                row = BoxLayout(spacing=dp(6), size_hint_y=None, height=dp(40))
+                ti = TextInput(text=self.block_names[i], background_color=C['card3'], foreground_color=C['text'])
                 def _st(instance, value, idx=i):
                     self.block_names[idx] = value
                 ti.bind(text=_st)
-                dyn_box.add_widget(ti)
+                row.add_widget(ti)
+                row.add_widget(self._override_btn(i))
+                dyn_box.add_widget(row)
             if n > 12:
                 dyn_box.add_widget(QLabel(text=f'... and {n-12} more', size=11, color=C['text2'], size_hint_y=None, height=dp(20)))
 
@@ -3335,8 +3577,126 @@ class BlockStudyScreen(Screen):
         start_btn.bind(on_press=self._generate_sequence)
         inner.add_widget(start_btn)
 
+        save_tpl_btn = QBtn(text='Save Current Setup as Template', bg=C['purple'], h=dp(46), radius=12, size_hint_y=None)
+        save_tpl_btn.bind(on_press=self._save_template_dialog)
+        inner.add_widget(save_tpl_btn)
+
         sv.add_widget(inner)
         self.root_box.add_widget(sv)
+
+    def _override_btn(self, idx):
+        """Small button showing/editing a per-block timer override — reused
+        for both the category flow (index-only rows) and the manual-name
+        flow (next to each block's name field)."""
+        ov = self.block_overrides.get(idx)
+        if ov:
+            label = f"{ov.get('work', '—')}/{ov.get('break', '—')}m"
+            bg = C['purple']
+        else:
+            label = 'Timer'
+            bg = C['card3']
+        b = QBtn(text=label, bg=bg, size=11, size_hint_x=None, width=dp(64), h=dp(40), radius=8)
+        b.bind(on_press=lambda *_, i=idx: self._edit_block_timer_dialog(i))
+        return b
+
+    def _edit_block_timer_dialog(self, idx):
+        ov = self.block_overrides.get(idx, {})
+        body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
+        _apply_bg(body, C['card'])
+        body.add_widget(QLabel(text='Leave a field blank to use the\nsession default for that value.',
+                                size=11, color=C['text2'], halign='center', size_hint_y=None, height=dp(36)))
+        row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        w_in = TextInput(text=str(ov['work']) if 'work' in ov else '', hint_text='Work (min)',
+                          background_color=C['card3'], foreground_color=C['text'], multiline=False)
+        b_in = TextInput(text=str(ov['break']) if 'break' in ov else '', hint_text='Break (min)',
+                          background_color=C['card3'], foreground_color=C['text'], multiline=False)
+        row.add_widget(w_in); row.add_widget(b_in)
+        body.add_widget(row)
+
+        p = [None]
+        def _save(*_):
+            w_txt, b_txt = w_in.text.strip(), b_in.text.strip()
+            new_ov = {}
+            try:
+                if w_txt: new_ov['work']  = int(w_txt)
+                if b_txt: new_ov['break'] = int(b_txt)
+            except ValueError:
+                info_popup('Invalid Input', 'Enter whole numbers only.')
+                return
+            if new_ov:
+                self.block_overrides[idx] = new_ov
+            else:
+                self.block_overrides.pop(idx, None)
+            p[0].dismiss()
+            self.on_enter_refresh()
+
+        def _clear(*_):
+            self.block_overrides.pop(idx, None)
+            p[0].dismiss()
+            self.on_enter_refresh()
+
+        btn_row = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(46))
+        save_b  = QBtn(text='Save', bg=C['success']); save_b.bind(on_press=_save)
+        clear_b = QBtn(text='Clear', bg=C['card3']);  clear_b.bind(on_press=_clear)
+        btn_row.add_widget(save_b); btn_row.add_widget(clear_b)
+        body.add_widget(btn_row)
+
+        p[0] = make_popup(f'Block {idx+1} Timer', body, (0.7, 0.42))
+        p[0].open()
+
+    def _template_summary(self, tpl):
+        n  = tpl.get('num_blocks', 0)
+        tt = tpl.get('timer_type', '25/5')
+        t_desc = f"{tpl.get('custom_work',25)}/{tpl.get('custom_break',5)}m" if tt == 'custom' else tt
+        if tpl.get('use_categories'):
+            cats = [c for c, v in tpl.get('selected_categories', {}).items() if v]
+            extra = (', '.join(cats[:2]) + ('…' if len(cats) > 2 else '')) if cats else 'no categories'
+        else:
+            extra = 'named blocks'
+        return f"{n} blocks · {t_desc} · {extra}"
+
+    def _load_template(self, tpl):
+        self.num_blocks          = tpl.get('num_blocks', 4)
+        self.timer_type          = tpl.get('timer_type', '25/5')
+        self.custom_work         = tpl.get('custom_work', 25)
+        self.custom_break        = tpl.get('custom_break', 5)
+        self.use_categories      = tpl.get('use_categories', False)
+        self.selected_categories = dict(tpl.get('selected_categories', {}))
+        self.block_names = [f"Block {i+1}" for i in range(20)]
+        for i, nm in enumerate(tpl.get('block_names', [])[:20]):
+            if nm:
+                self.block_names[i] = nm
+        self.block_overrides = {int(k): v for k, v in tpl.get('block_overrides', {}).items()}
+        self.on_enter_refresh()
+
+    def _save_template_dialog(self, *_):
+        def _on_name(name):
+            tpl = {
+                "name":                name,
+                "num_blocks":          self.num_blocks,
+                "timer_type":          self.timer_type,
+                "custom_work":         self.custom_work,
+                "custom_break":        self.custom_break,
+                "use_categories":      self.use_categories,
+                "selected_categories": dict(self.selected_categories),
+                "block_names":         list(self.block_names),
+                "block_overrides":     {str(k): v for k, v in self.block_overrides.items()},
+            }
+            state.setdefault('block_study_templates', []).append(tpl)
+            save_data(['structure'])
+            self.on_enter_refresh()
+        input_popup('Save Template', 'Template name', _on_name)
+
+    def _delete_template(self, idx):
+        templates = state.get('block_study_templates', [])
+        if not (0 <= idx < len(templates)):
+            return
+        name = templates[idx].get('name', 'this template')
+        def _do_delete():
+            del state['block_study_templates'][idx]
+            save_data(['structure'])
+            self.on_enter_refresh()
+        confirm_popup('Delete Template', f'Delete "{name}"?', _do_delete)
 
     def _manage_categories_dialog(self, *_):
         body = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(20))
@@ -3480,8 +3840,6 @@ class BlockStudyScreen(Screen):
                 info_popup('Empty Categories', 'The selected categories have no subjects!')
                 return
 
-            import random
-            
             # Balance Distribution
             counts = {}
             k = len(active_cats)
@@ -3513,15 +3871,23 @@ class BlockStudyScreen(Screen):
                 subj = sub_queues[cat].pop(0) if sub_queues[cat] else "Undefined"
                 b_name = f"{cat}: {subj}"
 
-                self.sequence.append({"type": "study", "duration": w_min * 60, "name": b_name, "status": "pending"})
-                if i < blocks - 1 and b_min > 0:
-                    self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
+                ov = self.block_overrides.get(i, {})
+                blk_w = max(1, ov.get('work', w_min))
+                blk_b = max(0, ov.get('break', b_min))
+
+                self.sequence.append({"type": "study", "duration": blk_w * 60, "name": b_name})
+                if i < blocks - 1 and blk_b > 0:
+                    self.sequence.append({"type": "break", "duration": blk_b * 60, "name": f"Break {i+1}"})
         else:
             for i in range(blocks):
                 b_name = self.block_names[i] if i < len(self.block_names) and self.block_names[i] else f"Study Block {i+1}"
-                self.sequence.append({"type": "study", "duration": w_min * 60, "name": b_name, "status": "pending"})
-                if i < blocks - 1 and b_min > 0:
-                    self.sequence.append({"type": "break", "duration": b_min * 60, "name": f"Break {i+1}", "status": "pending"})
+                ov = self.block_overrides.get(i, {})
+                blk_w = max(1, ov.get('work', w_min))
+                blk_b = max(0, ov.get('break', b_min))
+
+                self.sequence.append({"type": "study", "duration": blk_w * 60, "name": b_name})
+                if i < blocks - 1 and blk_b > 0:
+                    self.sequence.append({"type": "break", "duration": blk_b * 60, "name": f"Break {i+1}"})
         
         self.current_step = 0
         self.is_running = False
@@ -3603,19 +3969,28 @@ class BlockStudyScreen(Screen):
         else:
             self.is_running = True
             self.btn_play.text = 'Pause'
+            self._last_tick = time.time()  # Track real wall-clock time
             self._timer_event = Clock.schedule_interval(self._tick, 1)
 
     def _tick(self, dt):
+        now = time.time()
+        elapsed = now - getattr(self, '_last_tick', now)
+        self._last_tick = now
+
         if self.time_left > 0:
-            self.time_left -= 1
-            mins, secs = divmod(self.time_left, 60)
+            self.time_left -= elapsed
+            if self.time_left < 0: 
+                self.time_left = 0
+            mins, secs = divmod(int(self.time_left), 60)
             self.lbl_time.text = f"{int(mins):02d}:{int(secs):02d}"
-        else:
+        
+        if self.time_left <= 0:
             self._timer_event.cancel()
             self.is_running = False
-            
+            finished_type = self.sequence[self.current_step]['type']
+
             # Auto progress and append time studied if it was a study block
-            if self.sequence[self.current_step]['type'] == 'study':
+            if finished_type == 'study':
                 # Distribute back into global daily study tracker
                 _add_study_time(self.sequence[self.current_step]['duration'])
 
@@ -3623,12 +3998,28 @@ class BlockStudyScreen(Screen):
                 self.current_step += 1
                 self.time_left = self.sequence[self.current_step]["duration"]
                 self.on_enter_refresh()
+                # Block Study used to advance silently here — no flash, no
+                # sound — unlike the Pomodoro screen. Route through the same
+                # alert every block boundary now, same as a Pomodoro session.
+                _trigger_timer_alert(
+                    'Break Over!' if finished_type == 'break' else 'Study Block Complete!')
             else:
+                _play_alert_sound()  # popup already demands attention; just add sound
                 info_popup('Sequence Complete', 'Great job! You finished the Block Study.')
                 self._end_sequence()
 
     def _end_sequence(self, *args):
-        if self._timer_event: self._timer_event.cancel()
+        if self._timer_event: 
+            self._timer_event.cancel()
+            
+        # Award partial time if aborted mid-study block
+        if self.sequence and self.current_step < len(self.sequence):
+            current_block = self.sequence[self.current_step]
+            if current_block['type'] == 'study':
+                time_spent = current_block['duration'] - max(0, self.time_left)
+                if time_spent > 0:
+                    _add_study_time(time_spent)
+
         self.sequence = []
         self.on_enter_refresh()
 
@@ -4070,6 +4461,7 @@ def get_main_widget():
         secs_until = (midnight - now).total_seconds() + 90
         check_daily_reset()    # zero today_study_time for the new day
         check_weekly_reset()   # zero weekly total if a new week started
+        check_streak_status()  # break/freeze the streak if a day was missed
         _sr_process_missed()
         Clock.schedule_once(_schedule_midnight_check, secs_until)
 
@@ -4083,6 +4475,7 @@ def get_main_widget():
         return True # Allows the app to stay in RAM
     
     def _on_resume(*args):
+        check_streak_status()  # the day may have rolled over while paused
         save_data(["study"])
         # CRITICAL: Only resume background UI ticks if we are NOT on the screensaver
         if sm_ref and sm_ref.current != 'screensaver':
